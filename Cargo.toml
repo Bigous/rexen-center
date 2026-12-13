@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/xapi", "crates/xapi-codegen", "crates/xen-core", "crates/xen-vnc", "crates/xen-rrd", "crates/xapi-mock", "crates/xen-mcp", "crates/xen-update", "crates/xenadmin"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "BSD-2-Clause"

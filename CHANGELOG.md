@@ -5,8 +5,15 @@ All notable changes to ReXen Center. Versions follow the workspace version in
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-13
+
+Server updates with a rolling pool update, and a VM console that keeps up
+over a slow link.
+
 - **Server updates and rolling pool update**
-  ([#16](https://github.com/carcamano/rexen-center/issues/16)): the
+  ([#21](https://github.com/carcamano/rexen-center/pull/21), by
+  [@Bigous](https://github.com/Bigous), for
+  [#16](https://github.com/carcamano/rexen-center/issues/16)): the
   console had no way to update the servers themselves. It now asks each
   XCP-ng server which packages have an update (the `updater.py` host
   plugin), after connecting and daily (Options › Check servers for
@@ -29,7 +36,9 @@ All notable changes to ReXen Center. Versions follow the workspace version in
   server's clocks; a stale "API restart" of the mock that could forget the
   sessions of a server ejected from a pool right after it joined is gone.
 - **A console that keeps up over a slow link**
-  ([#22](https://github.com/carcamano/rexen-center/issues/22)). QEMU's VNC
+  ([#23](https://github.com/carcamano/rexen-center/pull/23), by
+  [@Bigous](https://github.com/Bigous), for
+  [#22](https://github.com/carcamano/rexen-center/issues/22)). QEMU's VNC
   server sends updates only from a timer and only to a client whose update
   request arrived before the tick; a tick with changes and no request makes
   the timer slower. The console asked for the next update after decoding
@@ -41,13 +50,17 @@ All notable changes to ReXen Center. Versions follow the workspace version in
   of delay each way, a changing screen went from 12.8 to 31.6 updates per
   second (the server's timer allows 33); nothing was measured on a real
   host yet.
-- **View > Console Statistics**: updates and kilobytes per second, the
+- **View > Console Statistics**
+  ([#23](https://github.com/carcamano/rexen-center/pull/23), by
+  [@Bigous](https://github.com/Bigous)): updates and kilobytes per second, the
   interval between updates, decoding and drawing time and the encoding, in
   the console's corner; also logged at `debug` level (target `xen_vnc`)
   every 5 seconds and when a session ends. `REXEN_CONSOLE_PACING` set to
   `after-decode` or `on-header` brings back the earlier ways of asking, to
   measure one against another.
-- **Less work per update**: a ZRLE rectangle is inflated once and read as a
+- **Less work per update**
+  ([#23](https://github.com/carcamano/rexen-center/pull/23), by
+  [@Bigous](https://github.com/Bigous)): a ZRLE rectangle is inflated once and read as a
   slice instead of one small read per pixel (a 1280x800 update: 26 ms to
   4 ms for raw tiles, 7 ms to 3.5 ms for text), pixels are converted once
   on the way to the screen instead of twice, separate changes are uploaded
