@@ -481,7 +481,11 @@ pub fn host_sections(ctx: Ctx<'_>, host_ref: &Ref<Host>, host: &HostRecord) -> V
     non_empty(vec![
         Section {
             title: t.sec_general,
-            rows: host_general_rows(ctx, host_ref, host),
+            rows: {
+                let mut rows = host_general_rows(ctx, host_ref, host);
+                rows.extend(updates_row(ctx, Some(host_ref)));
+                rows
+            },
         },
         Section {
             title: t.sec_certificates,
@@ -621,6 +625,44 @@ fn host_certificate_rows(ctx: Ctx<'_>, host: &HostRecord) -> Vec<Row> {
         .into_iter()
         .map(|c| Row::new(certificate_type_label(&c.r#type), certificate_value(c)))
         .collect()
+}
+
+/// The Updates row of a server (or, without one, of the pool): what the
+/// last check found. Left out until something is known.
+fn updates_row(ctx: Ctx<'_>, host: Option<&Ref<Host>>) -> Option<Row> {
+    let conn = ctx.connection?;
+    let label = crate::host_updates_strings::host_updates_strings().row_updates;
+    // Updates to install are not a fault: only a failed check or a
+    // restart that is due is marked.
+    let (text, warn) = match host {
+        Some(host) => {
+            let (status, restart) =
+                xen_core::host_updates::host_status(&conn.model, &conn.updates, host);
+            if status == xen_core::host_updates::HostStatus::Unknown && !restart {
+                return None;
+            }
+            let failed = status == xen_core::host_updates::HostStatus::Failed;
+            (
+                crate::host_updates_ui::host_status_text(conn, host).0,
+                failed || restart,
+            )
+        }
+        None => {
+            let status = xen_core::host_updates::pool_status(&conn.model, &conn.updates);
+            if status.unknown == status.hosts && status.restart == 0 {
+                return None;
+            }
+            (
+                crate::host_updates_ui::pool_status_text(conn).0,
+                status.failed > 0 || status.restart > 0,
+            )
+        }
+    };
+    Some(if warn {
+        Row::warn(label, text)
+    } else {
+        Row::new(label, text)
+    })
 }
 
 fn host_version_rows(host: &HostRecord) -> Vec<Row> {
@@ -822,6 +864,7 @@ pub fn pool_sections(ctx: Ctx<'_>, pool: &PoolRecord) -> Vec<Section> {
     if let Some(coordinator) = m.coordinator() {
         general.push(Row::new(t.version, host_version(coordinator)));
     }
+    general.extend(updates_row(ctx, None));
     general.push(Row::new(t.uuid, pool.uuid.clone()));
 
     let mut cas: Vec<&xapi::CertificateRecord> = m

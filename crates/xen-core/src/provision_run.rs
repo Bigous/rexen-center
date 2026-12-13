@@ -158,6 +158,8 @@ pub(crate) async fn run(
         | ActionRequest::DrDestroyVms { .. }
         | ActionRequest::DrDestroyVApps { .. }
         | ActionRequest::Org(_)
+        | ActionRequest::InstallUpdates(_)
+        | ActionRequest::DiscardRollingUpdate { .. }
         | ActionRequest::Device(_)
         | ActionRequest::DismissAlerts { .. }
         | ActionRequest::SetPerfmon { .. }

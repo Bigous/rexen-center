@@ -145,6 +145,9 @@ pub(crate) struct World {
     pub(crate) password: Option<String>,
     /// `127.0.0.1:port` of this server.
     pub(crate) authority: String,
+    /// How many times this server was ejected from a pool (each restarts
+    /// its API).
+    pub(crate) restores: u64,
     /// The database this server had as a standalone server, kept while it
     /// is a pool member (for when it is ejected).
     pub(crate) standalone: Option<BTreeMap<(String, String), Value>>,
@@ -987,11 +990,19 @@ pub(crate) fn run_after(state: &Arc<State>) {
                     c.db().absorb(objects, &host, &me);
                     c.changed.notify_waiters();
                 }
-                // The joining server's API restarts a moment later.
+                // The joining server's API restarts a moment later, unless
+                // the server was ejected again meanwhile: that restarted it
+                // already, and the sessions made since are not this
+                // restart's to forget.
                 let state = state.clone();
+                let restores = state.db().pool.restores;
                 state.runtime.clone().spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    state.db().sessions.clear();
+                    let mut db = state.db();
+                    if db.pool.restores == restores {
+                        db.sessions.clear();
+                    }
+                    drop(db);
                     state.changed.notify_waiters();
                 });
             }
@@ -1006,6 +1017,7 @@ pub(crate) fn run_after(state: &Arc<State>) {
                         db.objects = objects;
                     }
                     db.coordinator = None;
+                    db.pool.restores += 1;
                     db.sessions.clear();
                     db.events.clear();
                     db.seq += 1;

@@ -41,6 +41,8 @@ mod file_dialog;
 mod friendly_errors;
 mod ha_strings;
 mod ha_ui;
+mod host_updates_strings;
+mod host_updates_ui;
 mod i18n;
 mod icons;
 mod locale;

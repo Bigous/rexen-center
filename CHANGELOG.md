@@ -5,6 +5,30 @@ All notable changes to ReXen Center. Versions follow the workspace version in
 
 ## Unreleased
 
+- **Server updates and rolling pool update**
+  ([#16](https://github.com/carcamano/rexen-center/issues/16)): the
+  console had no way to update the servers themselves. It now asks each
+  XCP-ng server which packages have an update (the `updater.py` host
+  plugin), after connecting and daily (Options › Check servers for
+  updates) or with Check Now, and shows it in a new **Updates** view of the
+  notifications area and an Updates row on the General tab, with "restart
+  required" for a server updated but not restarted (the same
+  `rpm_patch_installation_time` key as Xen Orchestra). **Install
+  Updates...** (Tools, Pool and Server menus) opens a wizard: the pool or
+  server, the mode, prechecks with their answers, the progress and a
+  summary. A **rolling pool update** installs on every server, then
+  empties, restarts and enables one server at a time, the coordinator
+  first, with HA turned off for the duration and put back, VMs that cannot
+  move shut down or suspended and brought back as chosen, and the VMs
+  migrated back to their servers at the end; the connection follows the
+  coordinator's restart. Each step is recorded on the pool, so an
+  interrupted run is offered again (**Resume...**) or undone
+  (**Discard**); Cancel stops between steps only. "Install only, restart
+  later" and a standalone server's install-and-restart are the other
+  modes. The mock server gained the plugin and restarts that move a
+  server's clocks; a stale "API restart" of the mock that could forget the
+  sessions of a server ejected from a pool right after it joined is gone.
+
 ## 0.4.1 — 2026-12-04
 
 Menus take their style from one place; nothing changes on screen.

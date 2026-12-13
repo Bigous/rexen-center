@@ -202,6 +202,9 @@ pub enum Command {
         /// As for [`Command::NewPool`].
         ad: Option<(String, Password)>,
     },
+    /// Ask every live server of `connection` for its pending updates
+    /// (Check Now); the answers appear in [`ConnectionView::updates`].
+    CheckHostUpdates { connection: ConnectionId },
     /// Drop finished entries from the operation history.
     ClearFinishedOperations,
     /// Change and save the preferences.
@@ -312,6 +315,8 @@ pub struct ConnectionView {
     /// What the session may do (read after login; `None` until then or
     /// when the server could not tell).
     pub rbac: Option<Arc<SessionRbac>>,
+    /// What is known about the servers' updates.
+    pub updates: Arc<crate::host_updates::UpdatesView>,
     /// UUID of the pool, once loaded (duplicate detection).
     pub pool_uuid: Option<String>,
     /// `host:port` in use (duplicate detection).
@@ -491,6 +496,17 @@ pub struct BackendOptions {
     /// How long a transfer may wait for its next piece (the original's
     /// `HTTP_PUT_TIMEOUT`, 30 minutes).
     pub transfer_timeout: Duration,
+    /// Ask the connected servers for their pending updates by itself
+    /// (when the preference is on too): after connecting, then daily. Off
+    /// for the MCP server and for tests, which make only the calls they
+    /// are asked for.
+    pub updates_auto_check: bool,
+    /// After connecting, how long before that first check.
+    pub updates_auto_check_delay: Duration,
+    /// How often and how many times `updater.py` is asked again while it
+    /// says it is busy (Xen Orchestra: 2 s, 10 times).
+    pub updates_busy_retry: Duration,
+    pub updates_busy_tries: u32,
     /// Faults injected into transfers, for tests.
     #[doc(hidden)]
     pub transfer_faults: crate::xva_run::TransferFaults,
@@ -521,6 +537,10 @@ impl Default for BackendOptions {
             certificate_wait: Duration::from_secs(600),
             transfer_buffer: 32 << 10,
             transfer_timeout: Duration::from_secs(30 * 60),
+            updates_auto_check: true,
+            updates_auto_check_delay: Duration::from_secs(10),
+            updates_busy_retry: Duration::from_secs(2),
+            updates_busy_tries: 10,
             transfer_faults: crate::xva_run::TransferFaults::default(),
         }
     }
@@ -565,6 +585,7 @@ impl BackendHandle {
             notify_tx,
             commands: commands.downgrade(),
             credentials: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
             transfers: Mutex::new(HashMap::new()),
             options,
         });
@@ -644,6 +665,9 @@ pub(crate) struct Shared {
     commands: mpsc::WeakUnboundedSender<Command>,
     /// Where each connection's password comes from.
     credentials: Mutex<HashMap<ConnectionId, SecretCell>>,
+    /// Each connection's session slot, for operations that outlive a
+    /// session (a rolling update restarts the coordinator).
+    sessions: Mutex<HashMap<ConnectionId, SessionSlot>>,
     /// The XVA transfers running: their cancel buttons and wizard ends.
     transfers: Mutex<HashMap<OperationId, crate::xva_run::TransferControl>>,
     pub(crate) options: BackendOptions,
@@ -731,6 +755,17 @@ impl Shared {
                 }
             }
         }
+    }
+
+    /// The session connection `id` uses now, if it is logged in.
+    pub(crate) fn session(&self, id: ConnectionId) -> Option<Session> {
+        let slot = self
+            .sessions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()?;
+        slot_get(&slot)
     }
 
     pub(crate) fn store(&self) -> &Store {
@@ -824,6 +859,10 @@ impl Shared {
 
     pub(crate) fn remove_connection(&self, id: ConnectionId) {
         self.credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        self.sessions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
@@ -1114,8 +1153,11 @@ async fn run(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>
             Command::CancelOperation { operation } => {
                 shared.cancel_transfer(operation);
                 let state = shared.state();
+                // An update run stops between steps (the flag above): its
+                // current task is never cut short.
                 let target = state
                     .operation(operation)
+                    .filter(|op| !matches!(op.kind, OperationKind::HostUpdates(_)))
                     .and_then(|op| Some((op.connection?, op.task.clone()?)));
                 if let Some((connection, task)) = target
                     && let Some(session) =
@@ -1209,6 +1251,14 @@ async fn run(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>
                 let hosts = hosts.into_iter().map(member_of).collect();
                 crate::pool_run::start_join(&shared, member_of(pool), hosts, ad);
             }
+            Command::CheckHostUpdates { connection } => {
+                match active.get(&connection).and_then(|c| slot_get(&c.session)) {
+                    Some(session) => {
+                        crate::host_updates_run::start_check(&shared, connection, session);
+                    }
+                    None => tracing::debug!("update check ignored: not connected"),
+                }
+            }
             Command::ClearFinishedOperations => shared.update(|s| {
                 Arc::make_mut(&mut s.operations).retain(|o| o.is_running());
             }),
@@ -1286,6 +1336,7 @@ fn connect(
             busy_hosts: Arc::default(),
             busy_srs: Arc::default(),
             rbac: None,
+            updates: Arc::default(),
             pool_uuid: None,
             authority,
         }));
@@ -1301,6 +1352,11 @@ fn connect(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(id, secret.clone());
+    shared
+        .sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id, session.clone());
     let spec = ConnectionSpec {
         id,
         endpoint,
@@ -1315,6 +1371,9 @@ fn connect(
         session.clone(),
         wake.clone(),
     ));
+    if shared.options.updates_auto_check {
+        tokio::spawn(crate::host_updates_run::auto_check(shared.clone(), id));
+    }
     active.insert(
         id,
         ActiveConnection {

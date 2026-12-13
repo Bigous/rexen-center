@@ -60,6 +60,8 @@
   scancodes so the guest's own keyboard layout applies, clipboard both ways.
 - 📈 **Performance graphs and alerts** from XAPI's round-robin databases, with the
   original's zoom levels and alert settings.
+- 🩹 **Server updates**: what each XCP-ng server has pending, and a rolling pool
+  update that restarts one server at a time while the VMs keep running.
 - 🤖 **MCP server** (`rexencenter --mcp`): let an AI assistant read your pools and,
   only for the VMs you allow, start, stop and snapshot them.
 - 🎨 Light and dark themes, native file dialogs, a single binary per platform.
@@ -629,6 +631,78 @@ questions and messages. Open an area to see what works:
   including removing or logging out oneself. **Add Server** and **New
   Pool** join a server to the pool's domain first, asking for a domain
   account (asked again when refused);
+
+</details>
+
+<details>
+<summary><b>🩹 Server updates and rolling pool update</b></summary>
+
+This console's own (the original never handled XCP-ng's updates; not to be
+confused with [Updates](#updates), which is about this application):
+
+- **what is pending**: each server is asked through XCP-ng's `updater.py`
+  host plugin (`check_update`, installed on every XCP-ng 8.2 and 8.3
+  server) for the packages that have an update. The **Updates** view of the
+  notifications area (next to Alerts and Events) shows, per pool or
+  standalone server, how many servers have updates and how many packages,
+  each server's packages and new versions, when it was checked, and a pool
+  whose servers are not at the same level; **Check Now** asks again. A
+  server that cannot reach its repositories shows the error, never "up to
+  date". The General tab of a pool and of a server has an **Updates** row.
+  A server that was updated but not restarted shows **restart required**
+  (the install time is kept in the host's
+  `other_config["rpm_patch_installation_time"]` and compared with its
+  `boot_time`, as Xen Orchestra does, so both tools agree);
+- servers are checked about ten seconds after connecting and then daily,
+  unless **Options › Check servers for updates** is off (the servers contact
+  their repositories for it). A role that may not call host plugins is not
+  asked, and the view says so;
+- the **Install Updates** wizard (Tools menu, the Pool and Server menus,
+  the Updates view): **Select Servers** (a pool is updated whole),
+  **Permissions** (a restricted role; blocking), **Update Mode**,
+  **Prechecks**, **Install** (the progress, per server, with Cancel) and
+  **Summary**. Modes: a **rolling pool update** (on a standalone server:
+  install and restart it), or **install only, restart later**;
+- the **prechecks**: every server live; `check_update` answered on each; the
+  VMs that cannot be migrated off a server that will restart
+  (`host.get_vms_which_prevent_evacuation`: local storage, pass-through
+  devices, no other server with the memory…), each with its answer — shut
+  down and start afterwards, or suspend and resume afterwards, also for
+  all of them at once; HA, turned off for the duration when the box is
+  ticked; a server in maintenance mode (updated and restarted too, left
+  disabled); other tasks running on the pool; a rolling update already
+  recorded. **Check Again** asks anew; Install is offered only when nothing
+  blocking is left;
+- the **rolling pool update**, as Xen Orchestra's: HA is turned off (its
+  heartbeat SRs, configuration and tolerance remembered); every server
+  gets its updates, the coordinator first, so a failed install stops with
+  every server still up; then one server at a time, the coordinator
+  first: its chosen VMs shut down or suspended, `host.disable`,
+  `host.evacuate`, `host.reboot`, the wait for it to come back (20 minutes
+  by default, set on the Update Mode page), `host.enable`, its VMs started
+  or resumed; then every VM migrated back to the server it was on (a
+  checkbox); HA turned on again. The coordinator's restart drops the
+  connection: the run waits for it and goes on. A failure stops the run
+  where it is, never moving on to the next server by itself. **Cancel**
+  stops after the current step: a server is never left half-updated or in
+  the middle of a restart;
+- **Resume**: each step is first recorded on the pool
+  (`other_config["rexen-center.rolling_update"]`), so a run survives the
+  application closing. A pool with a record shows it in the Updates view
+  with **Resume...** (the wizard, its prechecks again, then only what is
+  left) and **Discard** (asked first: the servers the run disabled are
+  enabled, the VMs it stopped are started or resumed, HA turned on again
+  when asked, the record removed). A record written by a newer version of
+  the format is shown and can be discarded, not resumed.
+
+Not done: major version upgrades from installation media, XenServer's
+`pool.repository` updates and Citrix hotfixes, choosing packages,
+repositories or proxies, updating guest tools, scheduling an update for
+later, and ejecting a local ISO from the wizard (shut the VM down or
+suspend it there, or eject it first). A run started with another user's
+credentials (role elevation) has that one session only and cannot outlive
+the coordinator's restart: log in as a pool administrator for a rolling
+update. The MCP server never checks or installs updates.
 
 </details>
 
@@ -1456,6 +1530,27 @@ end to end:
   Updates…, the Options setting, Restart Now closing the window as Quit
   does, and an unsigned or badly signed release offering only its page with
   the reason;
+- the server updates (`crates/xen-core/src/host_updates.rs`,
+  `crates/xen-core/tests/host_updates.rs` and
+  `crates/xenadmin/src/app/tests/host_updates.rs` in the window), against the
+  mock's `updater.py` plugin (pending packages per server, a busy plugin, a
+  failing `yum`) and its restarts (new clocks, a coordinator whose restart
+  forgets every session, a server that stays down): the plugin's answer
+  read and a busy plugin asked again; a role that is not asked; "restart
+  required"; an install without restarts; a rolling update of three
+  servers with every install before any restart, the coordinator first,
+  each server restarted once, no VM stopped and each back on its server,
+  the connection surviving the coordinator's restart; HA turned off and
+  put back with its tolerance; a VM that cannot move stopping the run with
+  the server enabled again, then shut down and started as the wizard
+  chose; a failed install before any restart; Cancel between steps
+  without cancelling the task under way; a server that does not come back
+  in time, then Resume from another console doing only what is left; a
+  record of a newer format refused, Discard removing it; the check after
+  connecting and its preference; and in the window the Updates view, the
+  General tab's row, the wizard through a rolling update, a precheck that
+  blocks until answered, and an interrupted run offered again and
+  discarded;
 - that the committed generated code matches the pinned datamodel.
 
 A read-only check of the real window code against a real host (it types the

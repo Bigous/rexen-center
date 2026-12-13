@@ -104,6 +104,52 @@ pub enum OperationKind {
     Org(OrgKind),
     /// A GPU, USB, vTPM, memory or Remote Desktop operation (F14a).
     Device(DeviceKind),
+    /// Installing server updates (this console's own).
+    HostUpdates(UpdatesKind),
+}
+
+/// The history entry of a server update operation; `pool` is the pool's
+/// (or standalone server's) name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatesKind {
+    /// "Installing updates on '{pool}'".
+    Install { pool: String },
+    /// "Rolling update of '{pool}'" (`resume`: "Resuming the rolling
+    /// update of '{pool}'").
+    Rolling { pool: String, resume: bool },
+    /// "Discarding the rolling update of '{pool}'".
+    Discard { pool: String },
+}
+
+/// What a server update operation is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStep {
+    /// "Turning off high availability".
+    DisablingHa,
+    /// "Checking '{host}' for updates".
+    Checking { host: String },
+    /// "Installing updates on '{host}' ({index} of {count})".
+    Installing {
+        host: String,
+        index: usize,
+        count: usize,
+    },
+    /// "Shutting down '{vm}'" / "Suspending '{vm}'".
+    HaltingVm { vm: String, suspend: bool },
+    /// "Migrating VMs off '{host}'".
+    Evacuating { host: String },
+    /// "Restarting '{host}'".
+    Restarting { host: String },
+    /// "Waiting for '{host}' to come back".
+    WaitingFor { host: String },
+    /// "Enabling '{host}'".
+    Enabling { host: String },
+    /// "Starting '{vm}'" / "Resuming '{vm}'".
+    RestoringVm { vm: String, resume: bool },
+    /// "Moving '{vm}' back to '{host}'".
+    MovingBack { vm: String, host: String },
+    /// "Turning high availability on again".
+    EnablingHa,
 }
 
 /// The history entry of an F14a operation, with the names its title
@@ -660,6 +706,8 @@ pub enum OperationStep {
     StartingRecoveredVm { vm: String },
     /// Starting a recovered vApp.
     StartingVApp { name: String },
+    /// A step of a server update operation.
+    Update(UpdateStep),
 }
 
 /// How an operation ended (or that it has not).
@@ -817,6 +865,24 @@ pub fn operation_kind(model: &ConnectionModel, request: &ActionRequest) -> Opera
         request if request.is_vmss() => OperationKind::Vmss(vmss_kind(model, request)),
         request if request.is_dr() => OperationKind::Dr(dr_kind(model, request)),
         ActionRequest::Org(r) => OperationKind::Org(org_kind(model, r)),
+        request if request.is_host_updates() => {
+            let pool = model
+                .pool()
+                .map(|(_, p)| objects::pool_name(model, p))
+                .unwrap_or_default();
+            OperationKind::HostUpdates(match request {
+                ActionRequest::InstallUpdates(spec)
+                    if spec.mode == crate::host_updates::UpdateMode::Rolling =>
+                {
+                    UpdatesKind::Rolling {
+                        pool,
+                        resume: spec.resume,
+                    }
+                }
+                ActionRequest::InstallUpdates(_) => UpdatesKind::Install { pool },
+                _ => UpdatesKind::Discard { pool },
+            })
+        }
         ActionRequest::Device(r) => OperationKind::Device(device_kind(model, r)),
         request => OperationKind::Provision(provision_kind(model, request)),
     }
@@ -1487,6 +1553,8 @@ fn request_object(model: &ConnectionModel, request: &ActionRequest) -> Option<Op
         | ActionRequest::DrStart { .. }
         | ActionRequest::DrDestroyVms { .. }
         | ActionRequest::DrDestroyVApps { .. }
+        | ActionRequest::InstallUpdates(_)
+        | ActionRequest::DiscardRollingUpdate { .. }
         | ActionRequest::Org(_) => None,
         ActionRequest::Device(r) => {
             return r.vm().map(|vm| OperationObject::Vm(vm.clone()));
@@ -1631,6 +1699,9 @@ pub(crate) fn start_action_with(
             }
             request if request.is_pool() => {
                 crate::pool_run::run(&shared, connection, op, &session, request).await
+            }
+            request if request.is_host_updates() => {
+                crate::host_updates_run::run(&shared, connection, op, &session, request).await
             }
             request if request.is_ha() || request.is_ad() => {
                 crate::ha_run::run(&shared, connection, op, &session, request).await
@@ -2336,6 +2407,9 @@ pub enum Precheck {
     /// The first of `candidates` accepting a connection on `port` from
     /// this machine (Remote Desktop's address, `XSVNCScreen.PollPort`).
     RdpAddress { candidates: Vec<String>, port: u16 },
+    /// The Install Updates wizard's questions: `check_update` on every
+    /// live server and, with `rolling`, the VMs that cannot leave each.
+    HostUpdates { rolling: bool },
 }
 
 /// A VM that keeps a host from entering maintenance mode, and why (an
@@ -2375,6 +2449,7 @@ pub enum PrecheckResult {
     DrRecoverable(Result<Vec<(crate::dr::DrItem, crate::dr::Recoverable)>, Arc<xapi::Error>>),
     PossibleHosts(Result<Vec<Ref<Host>>, Arc<xapi::Error>>),
     RdpAddress(Option<String>),
+    HostUpdates(crate::host_updates::Prechecks),
 }
 
 pub(crate) fn run_precheck(
@@ -2537,6 +2612,9 @@ pub(crate) fn run_precheck(
             ),
             Precheck::RdpAddress { candidates, port } => PrecheckResult::RdpAddress(
                 crate::consoles::probe(&candidates, port, std::time::Duration::from_secs(3)).await,
+            ),
+            Precheck::HostUpdates { rolling } => PrecheckResult::HostUpdates(
+                crate::host_updates_run::prechecks(&shared, &session, connection, rolling).await,
             ),
         };
         shared.notify(Notification::Precheck {

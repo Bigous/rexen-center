@@ -140,6 +140,8 @@ pub enum DialogRequest {
     ConfigureDr,
     /// The Disaster Recovery wizard (`DRFailoverWizard`).
     DrWizard,
+    /// The Install Updates wizard for this connection's pool or server.
+    InstallUpdates,
     /// Manage vTPMs... (`VtpmManagementDialog`, F14a).
     ManageVtpm(Ref<Vm>),
     /// Memory Settings: the dialog for one VM, the wizard for several
@@ -726,6 +728,7 @@ impl ProvisionUi {
             | DialogRequest::AssignPolicy { .. }
             | DialogRequest::ConfigureDr
             | DialogRequest::DrWizard
+            | DialogRequest::InstallUpdates
             | DialogRequest::ManageVtpm(_)
             | DialogRequest::MemorySettings(_) => {
                 return;

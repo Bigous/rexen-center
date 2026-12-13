@@ -555,9 +555,25 @@ pub enum ActionRequest {
     /// GPUs, USB devices, vTPMs, memory settings and Remote Desktop (F14a,
     /// run by [`crate::devices_run`]).
     Device(Box<crate::devices::DeviceRequest>),
+    /// Install the servers' updates, with or without restarting them one
+    /// at a time (run by [`crate::host_updates_run`]).
+    InstallUpdates(Box<crate::host_updates::UpdateSpec>),
+    /// Forget the rolling update recorded on the pool, putting back what
+    /// it changed (`restore_ha`: turn HA on again too).
+    DiscardRollingUpdate {
+        restore_ha: bool,
+    },
 }
 
 impl ActionRequest {
+    /// A server update request (run by [`crate::host_updates_run`]).
+    pub fn is_host_updates(&self) -> bool {
+        matches!(
+            self,
+            Self::InstallUpdates(_) | Self::DiscardRollingUpdate { .. }
+        )
+    }
+
     /// A migration or move of the F12a wizard (run by
     /// [`crate::migrate_run`]).
     pub fn is_migrate(&self) -> bool {
@@ -1022,6 +1038,14 @@ impl ActionRequest {
         }
         let own: &[&str] = match self {
             Self::DismissAlerts { .. } => return vec!["message.destroy"],
+            Self::InstallUpdates(spec) => {
+                let mut m = crate::host_updates::rbac_methods(spec.mode);
+                m.push("task.destroy");
+                return m;
+            }
+            Self::DiscardRollingUpdate { .. } => {
+                return vec!["host.enable", "pool.remove_from_other_config"];
+            }
             Self::Org(request) => return request.rbac_methods(),
             Self::Device(request) => return request.rbac_methods(),
             // `VMCrossPoolMigrateAction.StaticRBACDependencies` on the

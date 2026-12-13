@@ -18,6 +18,7 @@ pub const WAIT: Duration = Duration::from_secs(10);
 pub fn fast_options(store: Arc<Store>) -> BackendOptions {
     BackendOptions {
         originator: "xen-core-tests".into(),
+        updates_auto_check: false,
         store,
         event_timeout: 2.0,
         heartbeat_interval: Duration::from_millis(200),

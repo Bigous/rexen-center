@@ -250,6 +250,7 @@ mod tests {
             busy_hosts: Default::default(),
             busy_srs: Default::default(),
             rbac: None,
+            updates: Default::default(),
             pool_uuid: None,
             authority: "s:443".into(),
         };

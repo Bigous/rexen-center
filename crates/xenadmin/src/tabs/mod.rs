@@ -94,6 +94,9 @@ pub struct Ctx<'a> {
     pub now: i64,
     /// View > Hidden Objects.
     pub show_hidden: bool,
+    /// The connection, for what is not in the cache (the servers' pending
+    /// updates). `None`: those rows are left out.
+    pub connection: Option<&'a xen_core::ConnectionView>,
 }
 
 /// The tabs shown for `subject` (`MainWindow.GetNewTabPages`).
@@ -370,6 +373,7 @@ pub(crate) mod test_support {
             model,
             now: NOW,
             show_hidden: false,
+            connection: None,
         }
     }
 }
