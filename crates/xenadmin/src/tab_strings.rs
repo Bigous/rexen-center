@@ -52,6 +52,15 @@ string_table! {
     con_gone = "This console is no longer available.",
     con_undocked_here = "The console is in its own window. Use Redock to bring it back.",
     con_window_title = "{name} - Console",
+    /// `{updates}`, `{kilobytes}`: per second
+    con_stats_rate = "{updates} updates/s, {kilobytes} kB/s",
+    /// `{median}`, `{p95}`: milliseconds between updates
+    con_stats_interval = "Interval: {median} ms (95%: {p95} ms)",
+    /// `{decode}`, `{upload}`: milliseconds per update
+    con_stats_times = "Decode: {decode} ms, draw: {upload} ms per update",
+    /// `{encoding}`: its name, e.g. ZRLE
+    con_stats_encoding = "Encoding: {encoding}",
+    con_stats_waiting = "No updates yet",
 
     type_sr = "Storage repository",
     type_template = "Template",
@@ -336,6 +345,7 @@ string_table! {
     view_local_storage = "Local Storage",
     view_snapshots = "Snapshots",
     view_hidden = "Hidden Objects",
+    view_console_statistics = "Console Statistics",
     tree_filter_label = "Filter:",
     tree_filter = "Filter by name",
     tree_filter_clear = "Clear filter",

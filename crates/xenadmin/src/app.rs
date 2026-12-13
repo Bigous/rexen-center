@@ -134,6 +134,7 @@ pub(crate) enum MenuCommand {
     SelectAll,
     ToggleEvents,
     ToggleTreeOption(TreeOption),
+    ToggleConsoleStatistics,
     /// An operation of the Pool, VM, Server or Storage menu.
     Operation {
         connection: ConnectionId,
@@ -472,6 +473,8 @@ impl XenAdminApp {
     /// started from this window once it runs (if it is still selected).
     fn update_consoles(&mut self, state: &AppState) {
         let selected = self.selected_console(state);
+        self.consoles
+            .set_statistics(state.settings.preferences.console_statistics);
         self.consoles
             .retain(selected.as_ref(), |c| state.connection(c).is_some());
         self.console_on_start.append(&mut self.ops.started);
@@ -894,6 +897,11 @@ impl XenAdminApp {
                 let label = option.label();
                 ui.checkbox(option.value(&mut prefs), label);
             }
+            ui.separator();
+            ui.checkbox(
+                &mut prefs.console_statistics,
+                tab_strings().view_console_statistics,
+            );
             if prefs != state.settings.preferences {
                 self.actions
                     .push(Action::Send(Command::SetPreferences(prefs)));
@@ -1061,6 +1069,12 @@ impl XenAdminApp {
                 MenuCommand::ToggleTreeOption(option),
             ));
         }
+        view.push(Item::Separator);
+        view.push(Item::check(
+            tab_strings().view_console_statistics,
+            state.settings.preferences.console_statistics,
+            MenuCommand::ToggleConsoleStatistics,
+        ));
         view.push(Item::Separator);
         view.push(Item::standard(Standard::FullScreen, s.view_full_screen));
         let view = menu(s.menu_view, Role::Other, view);
@@ -1295,6 +1309,12 @@ impl XenAdminApp {
                 let mut prefs = state.settings.preferences.clone();
                 let value = option.value(&mut prefs);
                 *value = !*value;
+                self.actions
+                    .push(Action::Send(Command::SetPreferences(prefs)));
+            }
+            MenuCommand::ToggleConsoleStatistics => {
+                let mut prefs = state.settings.preferences.clone();
+                prefs.console_statistics = !prefs.console_statistics;
                 self.actions
                     .push(Action::Send(Command::SetPreferences(prefs)));
             }

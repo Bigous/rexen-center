@@ -28,6 +28,32 @@ All notable changes to ReXen Center. Versions follow the workspace version in
   modes. The mock server gained the plugin and restarts that move a
   server's clocks; a stale "API restart" of the mock that could forget the
   sessions of a server ejected from a pool right after it joined is gone.
+- **A console that keeps up over a slow link**
+  ([#22](https://github.com/carcamano/rexen-center/issues/22)). QEMU's VNC
+  server sends updates only from a timer and only to a client whose update
+  request arrived before the tick; a tick with changes and no request makes
+  the timer slower. The console asked for the next update after decoding
+  the last one, so over a VPN every update was followed by ticks without a
+  request. It now asks as soon as an update's header is read and, while the
+  console is in use and drawn, every 20 ms as well; a quiet or hidden
+  console, and the text consoles of dom0 and PV guests, send nothing by
+  themselves. Against a fake console pacing itself as QEMU does, with 15 ms
+  of delay each way, a changing screen went from 12.8 to 31.6 updates per
+  second (the server's timer allows 33); nothing was measured on a real
+  host yet.
+- **View > Console Statistics**: updates and kilobytes per second, the
+  interval between updates, decoding and drawing time and the encoding, in
+  the console's corner; also logged at `debug` level (target `xen_vnc`)
+  every 5 seconds and when a session ends. `REXEN_CONSOLE_PACING` set to
+  `after-decode` or `on-header` brings back the earlier ways of asking, to
+  measure one against another.
+- **Less work per update**: a ZRLE rectangle is inflated once and read as a
+  slice instead of one small read per pixel (a 1280x800 update: 26 ms to
+  4 ms for raw tiles, 7 ms to 3.5 ms for text), pixels are converted once
+  on the way to the screen instead of twice, separate changes are uploaded
+  as separate rectangles (a clock in one corner and a window in another are
+  no longer the whole screen), and the decoder no longer waits while the
+  view builds its texture.
 
 ## 0.4.1 — 2026-12-04
 

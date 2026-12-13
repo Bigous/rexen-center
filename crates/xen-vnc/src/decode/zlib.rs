@@ -23,80 +23,55 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 */
 
-//! A `Read` over one ZRLE payload that feeds a zlib stream kept for the
-//! whole connection (RFB ZRLE uses a single zlib stream per connection).
+//! Inflates one ZRLE payload with the zlib stream kept for the whole
+//! connection (RFB ZRLE uses a single zlib stream per connection).
 //!
 //! Derived from vnc-rs 0.6.1 `src/codec/zlib.rs` (MIT; see `LICENSE-vnc-rs`),
-//! which carries the notice above.
+//! which carries the notice above. Changed: the payload is inflated in one
+//! go into a buffer the decoder then reads as a slice, instead of one small
+//! read through the zlib stream per pixel.
 
-use std::io::{Read, Result};
+use std::io::{Error, ErrorKind, Result};
 
-pub(super) struct ZlibReader<'a> {
-    decompressor: flate2::Decompress,
-    input: &'a [u8],
-}
-
-impl<'a> ZlibReader<'a> {
-    pub(super) fn new(decompressor: flate2::Decompress, input: &'a [u8]) -> ZlibReader<'a> {
-        ZlibReader {
-            decompressor,
-            input,
-        }
-    }
-
-    /// Gives the zlib stream back once the payload is used up. A server's
-    /// sync flush can leave an empty stored block that produced no output
-    /// yet; it is consumed here. Leftover data that would produce pixels is
-    /// an error.
-    pub(super) fn into_inner(mut self) -> Result<flate2::Decompress> {
-        let mut scratch = [0u8; 64];
-        while !self.input.is_empty() {
-            let in_before = self.decompressor.total_in();
-            let out_before = self.decompressor.total_out();
-            let status = self.decompressor.decompress(
-                self.input,
-                &mut scratch,
-                flate2::FlushDecompress::Sync,
-            );
-            let consumed = (self.decompressor.total_in() - in_before) as usize;
-            let produced = self.decompressor.total_out() - out_before;
-            self.input = &self.input[consumed..];
-            if status.is_err() || produced > 0 || consumed == 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "leftover zlib byte data",
-                ));
+/// Inflates all of `input` into `out` (emptied first), up to `limit` bytes.
+///
+/// A server ends each payload with a sync flush, so everything the payload
+/// holds comes out; more than `limit` is an error (the caller knows the
+/// most a rectangle can take).
+pub(super) fn inflate(
+    decompressor: &mut flate2::Decompress,
+    mut input: &[u8],
+    out: &mut Vec<u8>,
+    limit: usize,
+) -> Result<()> {
+    let invalid = |what: &str| Error::new(ErrorKind::InvalidData, what.to_owned());
+    out.clear();
+    loop {
+        if out.len() == out.capacity() {
+            if out.len() >= limit {
+                return Err(invalid("more zlib data than the rectangle can hold"));
             }
+            out.reserve((limit - out.len()).min(256 * 1024));
         }
-        Ok(self.decompressor)
-    }
-
-    pub(super) fn read_u8(&mut self) -> std::io::Result<u8> {
-        let mut buf = [0; 1];
-        self.read_exact(&mut buf)?;
-        Ok(buf[0])
-    }
-}
-
-impl Read for ZlibReader<'_> {
-    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-        let in_before = self.decompressor.total_in();
-        let out_before = self.decompressor.total_out();
-        let result =
-            self.decompressor
-                .decompress(self.input, output, flate2::FlushDecompress::None);
-        let consumed = (self.decompressor.total_in() - in_before) as usize;
-        let produced = (self.decompressor.total_out() - out_before) as usize;
-
-        self.input = &self.input[consumed..];
-        match result {
-            Ok(flate2::Status::Ok) => Ok(produced),
-            Ok(flate2::Status::BufError) => Ok(0),
-            Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-            Ok(flate2::Status::StreamEnd) => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "zlib stream end",
-            )),
+        let in_before = decompressor.total_in();
+        let out_before = decompressor.total_out();
+        let status = decompressor
+            .decompress_vec(input, out, flate2::FlushDecompress::Sync)
+            .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+        let consumed = (decompressor.total_in() - in_before) as usize;
+        let produced = decompressor.total_out() - out_before;
+        input = &input[consumed..];
+        if status == flate2::Status::StreamEnd {
+            return Err(invalid("zlib stream end"));
+        }
+        // Room left in the buffer: nothing more is waiting to come out.
+        if out.len() < out.capacity() {
+            if input.is_empty() {
+                return Ok(());
+            }
+            if consumed == 0 && produced == 0 {
+                return Err(invalid("zlib data that cannot be read"));
+            }
         }
     }
 }

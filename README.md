@@ -389,7 +389,22 @@ questions and messages. Open an area to see what works:
   link while the VM runs, shows the original's messages when it is shut
   down, suspended or paused (with "Click here to start it" / "resume it"),
   and the window **switches to the Console tab** when a VM started or
-  resumed from it begins to run;
+  resumed from it begins to run. Over a link with latency (a VPN) the
+  console **keeps an update request pending at the server** (this
+  console's own): QEMU's VNC server sends updates only from a timer, to a
+  client whose request arrived before the tick, and slows the timer down
+  when a tick has changes and no request. So the next request leaves as
+  soon as an update's header is read, and while the console is in use (an
+  update or input in the last 2 seconds) and drawn, one more every 20 ms;
+  a quiet or hidden console sends none by itself, and the text consoles of
+  dom0 and PV guests, which answer each request at once, get one request
+  per update. **View > Console Statistics** shows the session's numbers in
+  the console's corner (updates and kilobytes per second, the interval
+  between updates, decoding and drawing time, the encoding); the same
+  numbers go to the log at `debug` level (`RUST_LOG=xen_vnc=debug`) every
+  5 seconds and when the session ends. To compare on a real host, start
+  with `REXEN_CONSOLE_PACING=after-decode` (one request after each update,
+  as the original and as before) or `on-header`;
 - **external consoles**: Launch SSH Console on the Console tab (Linux VMs
   with an address, and servers) runs the platform's terminal with `ssh
   root@<address>`, or PuTTY or an OpenSSH binary set in Options > External
@@ -921,7 +936,14 @@ without its Windows keyboard hook; use the buttons and Ctrl+Alt+Insert.
 egui reports numpad keys as their main-keyboard twins (same characters,
 other scancodes), and gives no key event for numpad `*` and `.` on some
 platforms. A VNC password (a guest's own VNC server) is not supported: XAPI
-consoles never ask for one.
+consoles never ask for one. Over a slow link a floor remains whatever the
+client does: a key press shows one round trip, plus one tick of the
+server's timer (30 ms at best), plus one frame later. After a quiet moment
+QEMU's timer has slowed down (up to 3 seconds between ticks) and only
+input puts it back, so output that starts by itself can appear late; this
+console sends no fake input to prevent it. The server's encodings limit
+the rest: XCP-ng's QEMU sends no lossy (JPEG) updates, and this console
+asks for full colour.
 
 </details>
 
@@ -1322,7 +1344,12 @@ end to end:
   (`xen_vnc::testing::MockConsole`, served by the mock XAPI behind
   `CONNECT /console` with the session cookie checked); the scancode of every
   key position the US and ABNT2 layouts use, checked against the Linux
-  keymaps of those layouts; the backend console reconnecting after a reboot
+  keymaps of those layouts; the pacing of update requests against the fake
+  console pacing itself as QEMU does, over a link with latency on tokio's
+  paused clock (the rate with 0 to 50 ms each way, an idle, a hidden and a
+  text console sending nothing by themselves, the full request after a
+  resize, and that only message types QEMU knows are ever sent); the
+  session's statistics; the backend console reconnecting after a reboot
   and a toolstack restart, waiting while the VM is halted, and the dom0
   console in keysym mode; and in the window: the Console tab, keys (US and
   ABNT2 positions, Tab and arrows kept from egui), the mouse landing on the

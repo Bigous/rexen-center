@@ -40,13 +40,24 @@ pub(crate) enum Outcome {
 /// Decoder state kept for the whole connection (the ZRLE zlib stream).
 pub(crate) struct Decoders {
     zrle: zrle::Decoder,
+    /// Time spent drawing raw rectangles (see [`Decoders::take_busy`]).
+    busy: std::time::Duration,
 }
 
 impl Decoders {
     pub(crate) fn new() -> Self {
         Self {
             zrle: zrle::Decoder::new(),
+            busy: std::time::Duration::ZERO,
         }
+    }
+
+    /// The time spent, since the last call, turning payloads already
+    /// received into pixels. Counted for ZRLE and Raw, which read their
+    /// payload whole first; Hextile and RRE read as they draw, so their
+    /// work cannot be told from waiting for bytes and is left out.
+    pub(crate) fn take_busy(&mut self) -> std::time::Duration {
+        std::mem::take(&mut self.busy) + std::mem::take(&mut self.zrle.busy)
     }
 
     /// Decodes one rectangle of a FramebufferUpdate into `screen`.
@@ -60,7 +71,9 @@ impl Decoders {
         match enc {
             encoding::RAW => {
                 let data = read_pixels(input, area(rect)?).await?;
+                let started = std::time::Instant::now();
                 screen.lock().framebuffer.put_bgrx(rect, &data);
+                self.busy += started.elapsed();
                 Ok(Outcome::Drawn)
             }
             encoding::COPY_RECT => {

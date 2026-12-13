@@ -6,14 +6,23 @@
 //! the client asks for), acknowledges the QEMU Extended Key Event, sends a
 //! cursor shape, and records every client message so tests can check the
 //! keys, pointer events and clipboard text that arrived.
+//!
+//! By default it answers an update request as soon as there is something
+//! to send. With [`MockConsole::set_qemu_pacing`] it paces itself as QEMU's
+//! VNC server does (`ui/vnc.c` of 4.2.1): updates leave only on a timer
+//! tick, to a client whose request is pending, and the timer slows down
+//! when a tick sends nothing. [`delayed`] puts a link with latency between
+//! a client and the console.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::protocol::{ClientMessage, PixelFormat, Rect, client_msg, encoding, server_msg};
 
@@ -32,7 +41,12 @@ struct State {
     pixels: Vec<[u8; 4]>,
     /// Region changed since the last update, per session generation.
     dirty: Option<Rect>,
+    /// Bumped by every change of the pixels (QEMU's "the guest drew
+    /// since the last tick").
+    painted: u64,
     resized: bool,
+    qemu_pacing: bool,
+    updates_sent: u64,
     rfb_3_8: bool,
     ext_key: bool,
     send_cursor: bool,
@@ -69,7 +83,10 @@ impl MockConsole {
                 height,
                 pixels: vec![[96, 32, 0, 0]; usize::from(width) * usize::from(height)],
                 dirty: None,
+                painted: 0,
                 resized: false,
+                qemu_pacing: false,
+                updates_sent: 0,
                 rfb_3_8: false,
                 ext_key: true,
                 send_cursor: true,
@@ -105,6 +122,37 @@ impl MockConsole {
         self.lock().ext_key = yes;
     }
 
+    /// Pace updates as QEMU does, for the sessions started afterwards:
+    ///
+    /// * an update request is a flag (a full one wins), cleared when an
+    ///   update is sent;
+    /// * updates leave only on a timer tick, [`QEMU_TICK`] apart at best;
+    /// * a tick that finds the screen changed since the last one **and**
+    ///   sends it halves the interval (down to [`QEMU_TICK`]); any other
+    ///   tick adds [`QEMU_TICK_INC`], up to [`QEMU_TICK_MAX`];
+    /// * a key, pointer or clipboard message puts the interval back to
+    ///   [`QEMU_TICK`], with a tick at once if it was longer.
+    pub fn set_qemu_pacing(&self, yes: bool) {
+        self.lock().qemu_pacing = yes;
+    }
+
+    /// `FramebufferUpdate` messages sent so far, over every session.
+    pub fn updates_sent(&self) -> u64 {
+        self.lock().updates_sent
+    }
+
+    /// The update requests received: `(full, incremental)`.
+    pub fn update_requests(&self) -> (usize, usize) {
+        let s = self.lock();
+        let count = |wanted: bool| {
+            s.received
+                .iter()
+                .filter(|m| matches!(m, ClientMessage::UpdateRequest { incremental, .. } if *incremental == wanted))
+                .count()
+        };
+        (count(false), count(true))
+    }
+
     /// Use this encoding for updates instead of the client's preference.
     pub fn force_encoding(&self, encoding: Option<i32>) {
         self.lock().forced_encoding = encoding;
@@ -125,6 +173,7 @@ impl MockConsole {
                 Some(d) => d.union(&rect),
                 None => rect,
             });
+            s.painted += 1;
         }
         self.bump();
     }
@@ -152,6 +201,7 @@ impl MockConsole {
             s.pixels = vec![[0, 64, 0, 0]; usize::from(width) * usize::from(height)];
             s.resized = true;
             s.dirty = Some(Rect::new(0, 0, width, height));
+            s.painted += 1;
         }
         self.bump();
     }
@@ -322,11 +372,32 @@ impl MockConsole {
         let mut announce_cursor = false;
         let mut zlib = flate2::Compress::new(flate2::Compression::default(), true);
         let mut known_size = (w, h);
+        // QEMU's timer (see `set_qemu_pacing`).
+        let pacing = self.lock().qemu_pacing;
+        let mut interval = QEMU_TICK;
+        let mut next_tick = Instant::now() + interval;
+        let mut painted_seen = self.lock().painted;
         let result = loop {
+            let mut tick = false;
             tokio::select! {
                 m = messages.recv() => match m {
                     None => break Ok(()),
                     Some(m) => {
+                        // Input puts the timer back to its base, at once if
+                        // it had slowed down.
+                        if pacing
+                            && !matches!(
+                                m,
+                                ClientMessage::SetPixelFormat(_)
+                                    | ClientMessage::SetEncodings(_)
+                                    | ClientMessage::UpdateRequest { .. }
+                            )
+                        {
+                            if interval > QEMU_TICK {
+                                next_tick = Instant::now();
+                            }
+                            interval = QEMU_TICK;
+                        }
                         match &m {
                             ClientMessage::SetEncodings(list) => {
                                 client_encodings = list.clone();
@@ -345,6 +416,7 @@ impl MockConsole {
                 },
                 _ = changed.changed() => {}
                 _ = kill.changed() => break Ok(()),
+                _ = tokio::time::sleep_until(next_tick), if pacing => tick = true,
             }
 
             // Out-of-band messages.
@@ -362,7 +434,11 @@ impl MockConsole {
                 }
             }
 
-            if let Some(incremental) = request {
+            // With QEMU's pacing, updates leave on a tick only.
+            let mut sent = false;
+            if let Some(incremental) = request
+                && (tick || !pacing)
+            {
                 let mut s = self.lock();
                 let resized = s.resized || (s.width, s.height) != known_size;
                 let region = if !incremental || resized {
@@ -407,7 +483,20 @@ impl MockConsole {
                         out.extend_from_slice(&r);
                     }
                     request = None;
+                    sent = true;
+                    s.updates_sent += 1;
                 }
+            }
+            if tick {
+                let painted = self.lock().painted;
+                let has_dirty = painted != painted_seen;
+                painted_seen = painted;
+                interval = if has_dirty && sent {
+                    (interval / 2).max(QEMU_TICK)
+                } else {
+                    (interval + QEMU_TICK_INC).min(QEMU_TICK_MAX)
+                };
+                next_tick = Instant::now() + interval;
             }
             if !out.is_empty() {
                 if let Err(e) = wr.write_all(&out).await {
@@ -422,6 +511,57 @@ impl MockConsole {
         let _ = wr.shutdown().await;
         result
     }
+}
+
+/// QEMU's `VNC_REFRESH_INTERVAL_BASE`, `_INC` and `_MAX`.
+pub const QEMU_TICK: Duration = Duration::from_millis(30);
+pub const QEMU_TICK_INC: Duration = Duration::from_millis(50);
+pub const QEMU_TICK_MAX: Duration = Duration::from_millis(3000);
+
+/// A link with `delay` each way: what is written to one end can be read
+/// from the other `delay` later, in order.
+pub fn delayed(delay: Duration) -> (DuplexStream, DuplexStream) {
+    let (a, a_far) = tokio::io::duplex(1 << 20);
+    let (b, b_far) = tokio::io::duplex(1 << 20);
+    let (a_read, a_write) = tokio::io::split(a_far);
+    let (b_read, b_write) = tokio::io::split(b_far);
+    carry(a_read, b_write, delay);
+    carry(b_read, a_write, delay);
+    (a, b)
+}
+
+/// Moves bytes from `from` to `to`, each chunk `delay` after it was read.
+fn carry<R, W>(mut from: R, mut to: W, delay: Duration)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<(Instant, Vec<u8>)>();
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match from.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx
+                        .send((Instant::now() + delay, buf[..n].to_vec()))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(async move {
+        while let Some((at, bytes)) = rx.recv().await {
+            tokio::time::sleep_until(at).await;
+            if to.write_all(&bytes).await.is_err() || to.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown().await;
+    });
 }
 
 fn rect_header(rect: Rect, enc: i32) -> Vec<u8> {

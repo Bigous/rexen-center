@@ -6,10 +6,17 @@
 //! `RFB 003.003`. This client answers the server's version up to 3.8 and
 //! accepts the "None" security type only.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, ReadBuf,
+};
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::decode::{Decoders, Outcome};
 use crate::error::{Result, VncError};
@@ -17,6 +24,7 @@ use crate::framebuffer::{MAX_DIMENSION, Screen};
 use crate::protocol::{
     ClientMessage, ENCODINGS, PixelFormat, Rect, latin1_decode, latin1_encode, server_msg,
 };
+use crate::stats::Stats;
 
 /// Largest server text (desktop name, clipboard) accepted.
 const MAX_TEXT: u32 = 1024 * 1024;
@@ -173,19 +181,99 @@ async fn read_text<R: AsyncRead + Unpin>(r: &mut R) -> Result<String> {
     Ok(latin1_decode(&bytes))
 }
 
+/// When update requests are sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Pacing {
+    /// A request as soon as an update's header is read and, while the
+    /// console is active and shown and the server is QEMU, one every
+    /// [`PACE`] as well. The default.
+    #[default]
+    Paced,
+    /// A request as soon as an update's header is read, and no other.
+    OnHeader,
+    /// A request after an update's last rectangle is decoded: one request
+    /// outstanding, as the original console. Kept to measure against.
+    AfterDecode,
+}
+
+/// How a session behaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Options {
+    pub pacing: Pacing,
+}
+
+/// While a console is active, an update request goes out at least this
+/// often.
+///
+/// QEMU's VNC server (`ui/vnc.c`, 4.2.1 in XCP-ng 8.2 and 8.3) sends updates
+/// only from a timer, 30 ms apart at best, and only to a client whose
+/// request arrived before the tick; a tick that finds changed pixels and no
+/// request makes the timer 50 ms slower. A request is a flag there, not a
+/// queue, so repeating it costs its 10 bytes and nothing else. 20 ms is
+/// under the 30 ms tick, so every tick finds a request whatever the round
+/// trip.
+pub const PACE: Duration = Duration::from_millis(20);
+
+/// A console is active for this long after its last update or input; a
+/// quiet console then goes back to one pending request and sends nothing
+/// by itself.
+pub const ACTIVE_FOR: Duration = Duration::from_secs(2);
+
+/// How often a connected console logs its numbers at `debug` level.
+const LOG_EVERY: Duration = Duration::from_secs(5);
+
+/// A reader that counts the bytes it hands over.
+struct Counted<R> {
+    inner: R,
+    count: u64,
+}
+
+impl<R: AsyncRead + Unpin> AsyncRead for Counted<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.count += (buf.filled().len() - before) as u64;
+        poll
+    }
+}
+
+/// Runs one RFB session over `stream` until the server goes away (an error)
+/// or `inputs` is closed (`Ok`), with the default [`Options`].
+pub async fn run<S>(
+    stream: S,
+    screen: &Arc<Screen>,
+    inputs: &mut mpsc::UnboundedReceiver<Input>,
+    on_event: &(dyn Fn(ServerEvent) + Send + Sync),
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    run_with(stream, screen, inputs, on_event, Options::default()).await
+}
+
 /// Runs one RFB session over `stream` until the server goes away (an error)
 /// or `inputs` is closed (`Ok`).
 ///
 /// The screen is reset from the server's `ServerInit`; then the client
 /// asks for [`PixelFormat::BGRX`] and [`ENCODINGS`], requests a full
-/// update, and asks for an incremental update after each one (one request
-/// outstanding, as the original). Inputs queued before the call are sent
-/// once the session is up.
-pub async fn run<S>(
+/// update, and keeps an incremental request pending at the server as
+/// [`Options::pacing`] says. Inputs queued before the call are sent once
+/// the session is up.
+///
+/// Only the server that acknowledged the QEMU Extended Key Event gets the
+/// periodic requests of [`Pacing::Paced`]: that is QEMU (an HVM guest). The
+/// text consoles of dom0 and PV guests are `vncterm`, which answers every
+/// request at once, so a request per update is all they need.
+pub async fn run_with<S>(
     mut stream: S,
     screen: &Arc<Screen>,
     inputs: &mut mpsc::UnboundedReceiver<Input>,
     on_event: &(dyn Fn(ServerEvent) + Send + Sync),
+    options: Options,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -199,10 +287,24 @@ where
         state.cursor = None;
         state.cursor_generation += 1;
     }
+    let stats = screen.stats();
+    stats.reset();
+    // The session's numbers are logged once more when it ends, however it
+    // ends (an error, the console closed, the task dropped).
+    struct LogAtEnd<'a>(&'a Stats);
+    impl Drop for LogAtEnd<'_> {
+        fn drop(&mut self) {
+            log_stats(self.0);
+        }
+    }
+    let _log_at_end = LogAtEnd(stats);
     on_event(ServerEvent::Connected(init.clone()));
 
     let (read_half, write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::with_capacity(64 * 1024, read_half);
+    let mut reader = Counted {
+        inner: BufReader::with_capacity(64 * 1024, read_half),
+        count: 0,
+    };
     let mut writer = BufWriter::new(write_half);
 
     let mut out = Vec::new();
@@ -211,20 +313,42 @@ where
     full_request(screen, false).encode(&mut out);
     writer.write_all(&out).await?;
     writer.flush().await?;
+    stats.request_sent();
 
     // The reader asks the writer for the next update through this channel.
     let (requests_tx, mut requests) = mpsc::unbounded_channel::<ClientMessage>();
+    // When the console was last active (an update or input), for both
+    // loops: milliseconds since `started`.
+    let started = Instant::now();
+    let active_at = AtomicU64::new(0);
+    let touch = || {
+        let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        active_at.store(millis, Ordering::Release);
+    };
+    let is_active = || {
+        let since = Duration::from_millis(active_at.load(Ordering::Acquire));
+        started.elapsed().saturating_sub(since) < ACTIVE_FOR
+    };
 
     let read_loop = async {
         let mut decoders = Decoders::new();
         loop {
             match reader.read_u8().await? {
                 server_msg::FRAMEBUFFER_UPDATE => {
+                    let update_started = Instant::now();
                     let mut pad = [0u8; 1];
                     reader.read_exact(&mut pad).await?;
                     let count = reader.read_u16().await?;
+                    stats.update_started();
+                    touch();
+                    // The next request leaves now, before the rectangles
+                    // are read: the server has it for its next tick.
+                    if options.pacing != Pacing::AfterDecode {
+                        let _ = requests_tx.send(full_request(screen, true));
+                    }
                     let mut resized = false;
                     for _ in 0..count {
+                        let before = reader.count;
                         let x = reader.read_u16().await?;
                         let y = reader.read_u16().await?;
                         let width = reader.read_u16().await?;
@@ -237,10 +361,23 @@ where
                             resized = true;
                             on_event(ServerEvent::Resized { width, height });
                         }
+                        // The buffered reader reads ahead, so a rectangle's
+                        // count can include the start of the next; the sum
+                        // is right.
+                        stats.rectangle(encoding, reader.count - before);
                     }
+                    stats.update_finished(
+                        reader.count,
+                        update_started.elapsed(),
+                        decoders.take_busy(),
+                    );
                     on_event(ServerEvent::Updated);
                     // After a resize, ask for the whole new screen.
-                    let _ = requests_tx.send(full_request(screen, !resized));
+                    if resized {
+                        let _ = requests_tx.send(full_request(screen, false));
+                    } else if options.pacing == Pacing::AfterDecode {
+                        let _ = requests_tx.send(full_request(screen, true));
+                    }
                 }
                 server_msg::SET_COLOUR_MAP_ENTRIES => {
                     // Only sent for colour-mapped formats, which this client
@@ -268,7 +405,16 @@ where
     };
 
     let write_loop = async {
+        // When an update request last went out, and when the numbers were
+        // last logged.
+        let mut requested_at = Instant::now();
+        let mut log_at = Instant::now() + LOG_EVERY;
         loop {
+            // Periodic requests: an active, shown console of a QEMU server.
+            let paced = options.pacing == Pacing::Paced
+                && is_active()
+                && screen.is_shown()
+                && screen.lock().scancodes;
             let message = tokio::select! {
                 biased;
                 request = requests.recv() => match request {
@@ -276,22 +422,41 @@ where
                     None => return Ok(()),
                 },
                 input = inputs.recv() => match input {
-                    Some(input) => match translate(input, screen) {
-                        Some(m) => m,
-                        None => continue,
-                    },
+                    Some(input) => {
+                        touch();
+                        match translate(input, screen) {
+                            Some(m) => m,
+                            None => continue,
+                        }
+                    }
                     // The console was closed.
                     None => return Ok(()),
                 },
+                _ = tokio::time::sleep_until(requested_at + PACE), if paced => {
+                    full_request(screen, true)
+                }
+                _ = tokio::time::sleep_until(log_at) => {
+                    log_at = Instant::now() + LOG_EVERY;
+                    log_stats(stats);
+                    continue;
+                }
             };
             out.clear();
+            let mut sent_requests = u32::from(is_update_request(&message));
             message.encode(&mut out);
             // Send whatever else is already queued in the same write.
             while let Ok(more) = requests.try_recv() {
+                sent_requests += u32::from(is_update_request(&more));
                 more.encode(&mut out);
             }
             writer.write_all(&out).await?;
             writer.flush().await?;
+            if sent_requests > 0 {
+                requested_at = Instant::now();
+                for _ in 0..sent_requests {
+                    stats.request_sent();
+                }
+            }
         }
     };
 
@@ -299,6 +464,38 @@ where
         r = read_loop => r,
         w = write_loop => w,
     }
+}
+
+fn is_update_request(message: &ClientMessage) -> bool {
+    matches!(message, ClientMessage::UpdateRequest { .. })
+}
+
+/// The session's numbers as one `debug` line: counts and times only, never
+/// pixels, clipboard text or anything of the tunnel.
+fn log_stats(stats: &Stats) {
+    if !tracing::enabled!(target: "xen_vnc", tracing::Level::DEBUG) {
+        return;
+    }
+    let s = stats.snapshot();
+    let millis = |d: Option<Duration>| d.map_or(-1.0, |d| d.as_secs_f64() * 1000.0);
+    tracing::debug!(
+        target: "xen_vnc",
+        updates = s.updates,
+        rectangles = s.rectangles,
+        bytes = s.bytes,
+        requests = s.requests,
+        updates_per_second = format_args!("{:.1}", s.updates_per_second),
+        bytes_per_second = format_args!("{:.0}", s.bytes_per_second),
+        interval_min_ms = format_args!("{:.1}", millis(s.interval_min)),
+        interval_median_ms = format_args!("{:.1}", millis(s.interval_median)),
+        interval_p95_ms = format_args!("{:.1}", millis(s.interval_p95)),
+        receive_ms = s.receive_time.as_millis() as u64,
+        decode_ms = s.decode_time.as_millis() as u64,
+        upload_ms = s.upload_time.as_millis() as u64,
+        uploads = s.uploads,
+        encoding = s.main_encoding().map(|e| e.name()).unwrap_or_default(),
+        "console statistics"
+    );
 }
 
 /// An update request for the whole screen.

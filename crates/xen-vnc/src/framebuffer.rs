@@ -2,15 +2,23 @@
 //!
 //! Pixels are kept as opaque RGBA (what egui textures take). The decoders
 //! write wire pixels ([`PixelFormat::BGRX`](crate::protocol::PixelFormat::BGRX))
-//! into it; the console view uploads the region changed since its last look
-//! ([`Framebuffer::take_dirty`]).
+//! into it; the console view uploads the rectangles changed since its last
+//! look ([`Framebuffer::take_dirty_rects`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::protocol::{BYTES_PER_PIXEL, Rect};
+use crate::stats::Stats;
 
 /// Largest framebuffer side accepted from a server.
 pub const MAX_DIMENSION: u16 = 8192;
+
+/// Most separate changed rectangles kept; one more and they become their
+/// bounding box. A handful covers what a desktop does (a clock in one
+/// corner, a window in another) without making the list a cost of its own.
+pub const MAX_DIRTY_RECTS: usize = 8;
 
 /// The remote screen's pixels.
 #[derive(Clone)]
@@ -18,7 +26,9 @@ pub struct Framebuffer {
     width: u16,
     height: u16,
     rgba: Vec<u8>,
-    dirty: Option<Rect>,
+    /// Changed rectangles, none of which overlaps or exactly continues
+    /// another (see [`Framebuffer::mark`]).
+    dirty: Vec<Rect>,
     generation: u64,
 }
 
@@ -46,7 +56,7 @@ impl Framebuffer {
             width: 0,
             height: 0,
             rgba: Vec::new(),
-            dirty: None,
+            dirty: Vec::new(),
             generation: 0,
         };
         fb.resize(width, height);
@@ -83,13 +93,21 @@ impl Framebuffer {
 
     /// Copies the RGBA pixels of `rect` (clipped to the screen), row by row.
     pub fn region(&self, rect: Rect) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.region_into(rect, &mut out);
+        out
+    }
+
+    /// Appends the RGBA pixels of `rect` (clipped to the screen) to `out`
+    /// and returns the clipped rectangle.
+    pub fn region_into(&self, rect: Rect, out: &mut Vec<u8>) -> Rect {
         let rect = self.clip(rect);
-        let mut out = Vec::with_capacity(usize::from(rect.width) * usize::from(rect.height) * 4);
+        out.reserve(usize::from(rect.width) * usize::from(rect.height) * 4);
         for row in rect.y..rect.y + rect.height {
             let start = self.offset(rect.x, row);
             out.extend_from_slice(&self.rgba[start..start + usize::from(rect.width) * 4]);
         }
-        out
+        rect
     }
 
     /// Changes the size; the content becomes black and all of it dirty.
@@ -102,14 +120,22 @@ impl Framebuffer {
         self.rgba.extend(
             std::iter::repeat_n([0, 0, 0, 255], usize::from(width) * usize::from(height)).flatten(),
         );
-        self.dirty = Some(Rect::new(0, 0, width, height));
+        self.dirty.clear();
+        self.dirty.push(Rect::new(0, 0, width, height));
         self.generation += 1;
     }
 
-    /// The region changed since the last call (the whole screen after a
-    /// resize), or `None`.
+    /// The bounding box of what changed since the last call (the whole
+    /// screen after a resize), or `None`.
     pub fn take_dirty(&mut self) -> Option<Rect> {
-        self.dirty.take()
+        self.dirty.drain(..).reduce(|a, b| a.union(&b))
+    }
+
+    /// The rectangles changed since the last call, at most
+    /// [`MAX_DIRTY_RECTS`]: separate changes stay separate, so a change in
+    /// two corners is not the whole screen.
+    pub fn take_dirty_rects(&mut self) -> Vec<Rect> {
+        std::mem::take(&mut self.dirty)
     }
 
     /// Writes `rect` from wire pixels (`[b, g, r, x]` each, row by row).
@@ -138,13 +164,41 @@ impl Framebuffer {
         self.mark(clipped);
     }
 
-    /// Fills `rect` with one wire pixel (`[b, g, r, x]`).
-    pub fn fill_bgrx(&mut self, rect: Rect, pixel: [u8; 4]) {
+    /// Writes `rect` from pixels already in the framebuffer's form
+    /// (`[r, g, b, 255]` each, row by row): rows are copied as they are.
+    /// The part outside the screen is dropped.
+    pub fn put_rgba(&mut self, rect: Rect, data: &[u8]) {
+        let stride = usize::from(rect.width) * 4;
+        if data.len() < stride * usize::from(rect.height) {
+            return;
+        }
         let clipped = self.clip(rect);
         if clipped.is_empty() {
             return;
         }
-        let rgba = [pixel[2], pixel[1], pixel[0], 255];
+        let dx = usize::from(clipped.x - rect.x) * 4;
+        let dy = usize::from(clipped.y - rect.y);
+        let len = usize::from(clipped.width) * 4;
+        for row in 0..usize::from(clipped.height) {
+            let from = (dy + row) * stride + dx;
+            let start = self.offset(clipped.x, clipped.y + row as u16);
+            self.rgba[start..start + len].copy_from_slice(&data[from..from + len]);
+        }
+        self.mark(clipped);
+    }
+
+    /// Fills `rect` with one wire pixel (`[b, g, r, x]`).
+    pub fn fill_bgrx(&mut self, rect: Rect, pixel: [u8; 4]) {
+        self.fill_rgba(rect, [pixel[2], pixel[1], pixel[0], 255]);
+    }
+
+    /// Fills `rect` with one pixel in the framebuffer's form
+    /// (`[r, g, b, 255]`).
+    pub fn fill_rgba(&mut self, rect: Rect, rgba: [u8; 4]) {
+        let clipped = self.clip(rect);
+        if clipped.is_empty() {
+            return;
+        }
         for row in clipped.y..clipped.y + clipped.height {
             let start = self.offset(clipped.x, row);
             let row = &mut self.rgba[start..start + usize::from(clipped.width) * 4];
@@ -196,13 +250,34 @@ impl Framebuffer {
         )
     }
 
+    /// Adds `rect` to the changed rectangles. Two rectangles become one
+    /// when their bounding box holds no pixel outside them (they overlap
+    /// enough, or one continues the other: the tiles of a ZRLE rectangle
+    /// end up as one). Past [`MAX_DIRTY_RECTS`] all become their bounding
+    /// box.
     fn mark(&mut self, rect: Rect) {
-        self.dirty = Some(match self.dirty {
-            Some(d) => d.union(&rect),
-            None => rect,
-        });
         self.generation += 1;
+        let mut rect = rect;
+        // A merge can make the result mergeable with another: start again.
+        while let Some(i) = self.dirty.iter().position(|d| mergeable(d, &rect)) {
+            rect = self.dirty.swap_remove(i).union(&rect);
+        }
+        self.dirty.push(rect);
+        if self.dirty.len() > MAX_DIRTY_RECTS {
+            let all = self.dirty.drain(..).reduce(|a, b| a.union(&b));
+            self.dirty.extend(all);
+        }
     }
+}
+
+fn pixels(rect: &Rect) -> u64 {
+    u64::from(rect.width) * u64::from(rect.height)
+}
+
+/// Whether the bounding box of `a` and `b` is no larger than the two
+/// together.
+fn mergeable(a: &Rect, b: &Rect) -> bool {
+    pixels(&a.union(b)) <= pixels(a) + pixels(b)
 }
 
 /// The pointer shape the server sends (Cursor pseudo-encoding); the client
@@ -234,15 +309,61 @@ pub struct ScreenState {
     pub scancodes: bool,
 }
 
-/// A [`ScreenState`] shared between the protocol task and the view.
-#[derive(Debug, Default)]
+/// How long after its last drawing a console still counts as shown.
+const SHOWN_FOR: Duration = Duration::from_millis(1000);
+
+/// A [`ScreenState`] shared between the protocol task and the view, with
+/// the session's [`Stats`] and whether the view is being drawn.
+#[derive(Debug)]
 pub struct Screen {
     state: Mutex<ScreenState>,
+    stats: Stats,
+    created: Instant,
+    /// Milliseconds since `created` of the view's last drawing, plus one;
+    /// 0 while no view reported any (then the console counts as shown).
+    drawn: AtomicU64,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            stats: Stats::default(),
+            created: Instant::now(),
+            drawn: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Screen {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// What the session measured (see [`Stats`]).
+    pub fn stats(&self) -> &Stats {
+        &self.stats
+    }
+
+    /// The view says it has just drawn the console. A view that reports
+    /// its drawings and then stops (minimised, hidden behind another tab)
+    /// makes [`Screen::is_shown`] false, and the session stops asking for
+    /// updates faster than they come.
+    pub fn mark_drawn(&self) {
+        let millis = u64::try_from(self.created.elapsed().as_millis()).unwrap_or(u64::MAX - 1);
+        self.drawn.store(millis + 1, Ordering::Release);
+    }
+
+    /// Whether the console is being drawn: always for a screen no view
+    /// reports on, otherwise if it was drawn in the last second.
+    pub fn is_shown(&self) -> bool {
+        match self.drawn.load(Ordering::Acquire) {
+            0 => true,
+            stamp => {
+                let drawn = Duration::from_millis(stamp - 1);
+                self.created.elapsed().saturating_sub(drawn) < SHOWN_FOR
+            }
+        }
     }
 
     /// Locks the state (held only briefly by the protocol task).
@@ -305,6 +426,57 @@ mod tests {
             fb.region(Rect::new(0, 1, 1, 2)),
             [1, 0, 0, 255, 2, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn separate_changes_stay_separate_and_tiles_become_one() {
+        let mut fb = Framebuffer::new(400, 300);
+        fb.take_dirty();
+        // Two corners: two rectangles, not the whole screen.
+        fb.fill_bgrx(Rect::new(0, 0, 10, 10), bgrx(1, 1, 1));
+        fb.fill_bgrx(Rect::new(390, 290, 10, 10), bgrx(2, 2, 2));
+        let mut rects = fb.take_dirty_rects();
+        rects.sort_by_key(|r| r.x);
+        assert_eq!(
+            rects,
+            [Rect::new(0, 0, 10, 10), Rect::new(390, 290, 10, 10)]
+        );
+        assert!(fb.take_dirty_rects().is_empty());
+        // The 64x64 tiles of a 192x128 rectangle, row by row: one again.
+        for ty in [0u16, 64] {
+            for tx in [0u16, 64, 128] {
+                fb.fill_bgrx(Rect::new(100 + tx, 50 + ty, 64, 64), bgrx(3, 3, 3));
+            }
+        }
+        assert_eq!(fb.take_dirty_rects(), [Rect::new(100, 50, 192, 128)]);
+        // A rectangle inside another adds nothing.
+        fb.fill_bgrx(Rect::new(0, 0, 50, 50), bgrx(4, 4, 4));
+        fb.fill_bgrx(Rect::new(10, 10, 5, 5), bgrx(5, 5, 5));
+        assert_eq!(fb.take_dirty_rects(), [Rect::new(0, 0, 50, 50)]);
+        // More than the cap: their bounding box.
+        for i in 0..=MAX_DIRTY_RECTS as u16 {
+            fb.fill_bgrx(Rect::new(i * 20, i * 20, 4, 4), bgrx(6, 6, 6));
+        }
+        let last = MAX_DIRTY_RECTS as u16 * 20 + 4;
+        assert_eq!(fb.take_dirty_rects(), [Rect::new(0, 0, last, last)]);
+        // The bounding box is still there for who wants one rectangle.
+        fb.fill_bgrx(Rect::new(0, 0, 1, 1), bgrx(7, 7, 7));
+        fb.fill_bgrx(Rect::new(9, 9, 1, 1), bgrx(7, 7, 7));
+        assert_eq!(fb.take_dirty(), Some(Rect::new(0, 0, 10, 10)));
+    }
+
+    #[test]
+    fn a_screen_counts_as_shown_until_a_view_stops_drawing_it() {
+        let screen = Screen::new();
+        assert!(screen.is_shown());
+        screen.mark_drawn();
+        assert!(screen.is_shown());
+        // As if the last drawing was long ago.
+        screen.drawn.store(1, Ordering::Release);
+        std::thread::sleep(SHOWN_FOR + Duration::from_millis(50));
+        assert!(!screen.is_shown());
+        screen.mark_drawn();
+        assert!(screen.is_shown());
     }
 
     #[test]

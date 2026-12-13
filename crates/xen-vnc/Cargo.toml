@@ -16,11 +16,12 @@ testing = []
 flate2 = { workspace = true }
 rustls = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util"] }
+tokio = { workspace = true, features = ["io-util", "time"] }
 tokio-rustls = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["io-util", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "rt-multi-thread", "test-util"] }
 # The integration tests use the fake console.
 xen-vnc = { path = ".", features = ["testing"] }
 
