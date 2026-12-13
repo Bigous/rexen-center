@@ -5556,7 +5556,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "xapi"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "reqwest",
@@ -5573,7 +5573,7 @@ dependencies = [
 
 [[package]]
 name = "xapi-codegen"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "ring",
  "serde_json",
@@ -5581,7 +5581,7 @@ dependencies = [
 
 [[package]]
 name = "xapi-mock"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -5612,7 +5612,7 @@ dependencies = [
 
 [[package]]
 name = "xen-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "arc-swap",
  "directories",
@@ -5637,7 +5637,7 @@ dependencies = [
 
 [[package]]
 name = "xen-mcp"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5653,7 +5653,7 @@ dependencies = [
 
 [[package]]
 name = "xen-rrd"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "quick-xml",
  "reqwest",
@@ -5666,7 +5666,7 @@ dependencies = [
 
 [[package]]
 name = "xen-update"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "reqwest",
@@ -5686,19 +5686,20 @@ dependencies = [
 
 [[package]]
 name = "xen-vnc"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "flate2",
  "rustls",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "xen-vnc",
 ]
 
 [[package]]
 name = "xenadmin"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "egui",

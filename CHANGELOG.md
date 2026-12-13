@@ -5,6 +5,69 @@ All notable changes to ReXen Center. Versions follow the workspace version in
 
 ## Unreleased
 
+## 0.5.0 — 2026-12-13
+
+Server updates with a rolling pool update, and a VM console that keeps up
+over a slow link.
+
+- **Server updates and rolling pool update**
+  ([#21](https://github.com/carcamano/rexen-center/pull/21), by
+  [@Bigous](https://github.com/Bigous), for
+  [#16](https://github.com/carcamano/rexen-center/issues/16)): the
+  console had no way to update the servers themselves. It now asks each
+  XCP-ng server which packages have an update (the `updater.py` host
+  plugin), after connecting and daily (Options › Check servers for
+  updates) or with Check Now, and shows it in a new **Updates** view of the
+  notifications area and an Updates row on the General tab, with "restart
+  required" for a server updated but not restarted (the same
+  `rpm_patch_installation_time` key as Xen Orchestra). **Install
+  Updates...** (Tools, Pool and Server menus) opens a wizard: the pool or
+  server, the mode, prechecks with their answers, the progress and a
+  summary. A **rolling pool update** installs on every server, then
+  empties, restarts and enables one server at a time, the coordinator
+  first, with HA turned off for the duration and put back, VMs that cannot
+  move shut down or suspended and brought back as chosen, and the VMs
+  migrated back to their servers at the end; the connection follows the
+  coordinator's restart. Each step is recorded on the pool, so an
+  interrupted run is offered again (**Resume...**) or undone
+  (**Discard**); Cancel stops between steps only. "Install only, restart
+  later" and a standalone server's install-and-restart are the other
+  modes. The mock server gained the plugin and restarts that move a
+  server's clocks; a stale "API restart" of the mock that could forget the
+  sessions of a server ejected from a pool right after it joined is gone.
+- **A console that keeps up over a slow link**
+  ([#23](https://github.com/carcamano/rexen-center/pull/23), by
+  [@Bigous](https://github.com/Bigous), for
+  [#22](https://github.com/carcamano/rexen-center/issues/22)). QEMU's VNC
+  server sends updates only from a timer and only to a client whose update
+  request arrived before the tick; a tick with changes and no request makes
+  the timer slower. The console asked for the next update after decoding
+  the last one, so over a VPN every update was followed by ticks without a
+  request. It now asks as soon as an update's header is read and, while the
+  console is in use and drawn, every 20 ms as well; a quiet or hidden
+  console, and the text consoles of dom0 and PV guests, send nothing by
+  themselves. Against a fake console pacing itself as QEMU does, with 15 ms
+  of delay each way, a changing screen went from 12.8 to 31.6 updates per
+  second (the server's timer allows 33); nothing was measured on a real
+  host yet.
+- **View > Console Statistics**
+  ([#23](https://github.com/carcamano/rexen-center/pull/23), by
+  [@Bigous](https://github.com/Bigous)): updates and kilobytes per second, the
+  interval between updates, decoding and drawing time and the encoding, in
+  the console's corner; also logged at `debug` level (target `xen_vnc`)
+  every 5 seconds and when a session ends. `REXEN_CONSOLE_PACING` set to
+  `after-decode` or `on-header` brings back the earlier ways of asking, to
+  measure one against another.
+- **Less work per update**
+  ([#23](https://github.com/carcamano/rexen-center/pull/23), by
+  [@Bigous](https://github.com/Bigous)): a ZRLE rectangle is inflated once and read as a
+  slice instead of one small read per pixel (a 1280x800 update: 26 ms to
+  4 ms for raw tiles, 7 ms to 3.5 ms for text), pixels are converted once
+  on the way to the screen instead of twice, separate changes are uploaded
+  as separate rectangles (a clock in one corner and a window in another are
+  no longer the whole screen), and the decoder no longer waits while the
+  view builds its texture.
+
 ## 0.4.1 — 2026-12-04
 
 Menus take their style from one place; nothing changes on screen.

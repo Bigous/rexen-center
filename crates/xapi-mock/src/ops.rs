@@ -924,12 +924,17 @@ impl Db {
                 set_enabled(self, true);
             }
             HostEffect::Reboot => {
-                // The host comes back enabled, with a new boot time.
+                // The host comes back enabled, with a new boot time
+                // (see `host_updates`), unless a test keeps it down.
+                let Some((boot, agent)) = self.rebooted(host) else {
+                    self.set_live(host, false);
+                    return false;
+                };
                 set_enabled(self, true);
                 self.modify("host", host, |rec| {
                     if let Some(Value::Object(oc)) = rec.get_mut("other_config") {
-                        oc.insert("boot_time".into(), json!("1795200000."));
-                        oc.insert("agent_start_time".into(), json!("1795200060."));
+                        oc.insert("boot_time".into(), json!(boot));
+                        oc.insert("agent_start_time".into(), json!(agent));
                     }
                 });
                 return self.is_master(host);

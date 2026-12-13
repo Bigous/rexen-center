@@ -126,6 +126,7 @@ fn f9_run(h: &mut Harness<'static, XenAdminApp>, long: Duration) -> String {
         model: &m,
         now: 0,
         show_hidden: false,
+        connection: None,
     };
     let pool = m.pool().map(|(r, _)| r.clone()).expect("a pool");
     note(
@@ -571,6 +572,7 @@ fn ip_rows_of(m: &ConnectionModel, host: &Ref<Host>) -> usize {
         model: m,
         now: 0,
         show_hidden: false,
+        connection: None,
     };
     tabs::network::ip_configuration_rows(ctx, Some(host))
         .1

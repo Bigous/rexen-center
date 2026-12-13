@@ -471,6 +471,7 @@ mod tests {
         assert_eq!(table.column(t.col_cbt), [t.cbt_disabled, t.cbt_enabled]);
         let hidden = Ctx {
             show_hidden: true,
+            connection: None,
             ..ctx(&m)
         };
         assert_eq!(sr_disks(hidden, nfs).rows.len(), 3);

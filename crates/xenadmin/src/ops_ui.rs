@@ -1816,6 +1816,7 @@ mod tests {
             busy_hosts: Arc::default(),
             busy_srs: Arc::default(),
             rbac: Some(Arc::new(SessionRbac::superuser())),
+            updates: Default::default(),
             pool_uuid: None,
             authority: "s".into(),
         }

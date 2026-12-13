@@ -83,6 +83,57 @@ pub struct ConsoleView {
     /// The egui pass it was last drawn in (drawn once per pass, even when
     /// it moves between its window and the tab during one).
     drawn_pass: Option<u64>,
+    /// View > Console Statistics: the session's numbers in the corner.
+    pub statistics: bool,
+    /// The statistics' lines and when they were read.
+    statistics_text: Option<(std::time::Instant, Vec<String>)>,
+}
+
+/// How often the statistics in the corner are read again.
+const STATISTICS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The lines of View > Console Statistics for `stats`.
+pub fn statistics_lines(stats: &xen_vnc::Snapshot) -> Vec<String> {
+    let t = tab_strings();
+    if stats.updates == 0 {
+        return vec![t.con_stats_waiting.to_owned()];
+    }
+    let millis = |d: Option<std::time::Duration>| match d {
+        Some(d) => format!("{:.0}", d.as_secs_f64() * 1000.0),
+        None => "-".to_owned(),
+    };
+    let per_update =
+        |d: std::time::Duration| format!("{:.1}", d.as_secs_f64() * 1000.0 / stats.updates as f64);
+    let mut lines = vec![
+        fill(
+            t.con_stats_rate,
+            &[
+                ("updates", &format!("{:.0}", stats.updates_per_second)),
+                (
+                    "kilobytes",
+                    &format!("{:.0}", stats.bytes_per_second / 1000.0),
+                ),
+            ],
+        ),
+        fill(
+            t.con_stats_interval,
+            &[
+                ("median", &millis(stats.interval_median)),
+                ("p95", &millis(stats.interval_p95)),
+            ],
+        ),
+        fill(
+            t.con_stats_times,
+            &[
+                ("decode", &per_update(stats.decode_time)),
+                ("upload", &per_update(stats.upload_time)),
+            ],
+        ),
+    ];
+    if let Some(e) = stats.main_encoding() {
+        lines.push(fill(t.con_stats_encoding, &[("encoding", &e.name())]));
+    }
+    lines
 }
 
 /// Points of wheel movement per wheel "click" sent to the guest.
@@ -106,63 +157,120 @@ impl ConsoleView {
             image: None,
             wheel: 0.0,
             drawn_pass: None,
+            statistics: false,
+            statistics_text: None,
         }
     }
 
     /// Uploads what changed in the framebuffer; returns the texture and the
     /// framebuffer size.
+    ///
+    /// The screen's lock is held only to copy the changed pixels out (the
+    /// decoder waits for it); they become a texture after it is released.
+    /// The framebuffer's pixels are opaque, so they are already what a
+    /// texture takes (premultiplied RGBA) and are not converted again.
     fn upload(&mut self, ctx: &Context, smooth: bool) -> Option<(egui::TextureId, Vec2)> {
+        let started = std::time::Instant::now();
         let screen = self.handle.screen().clone();
-        let mut state = screen.lock();
-        let fb = &mut state.framebuffer;
-        let (w, h) = (usize::from(fb.width()), usize::from(fb.height()));
-        if w == 0 || h == 0 {
-            return None;
-        }
         let options = if smooth {
             TextureOptions::LINEAR
         } else {
             TextureOptions::NEAREST
         };
-        let size_changed = self.texture.as_ref().is_none_or(|t| t.size() != [w, h]);
-        if size_changed || smooth != self.texture_smooth {
-            fb.take_dirty();
-            let image = ColorImage::from_rgba_unmultiplied([w, h], fb.rgba());
+        // What to upload: the whole screen, or the changed rectangles.
+        let mut whole: Option<Vec<u8>> = None;
+        let mut parts: Vec<(xen_vnc::Rect, Vec<u8>)> = Vec::new();
+        let (w, h) = {
+            let mut state = screen.lock();
+            let fb = &mut state.framebuffer;
+            let (w, h) = (usize::from(fb.width()), usize::from(fb.height()));
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let size_changed = self.texture.as_ref().is_none_or(|t| t.size() != [w, h]);
+            if size_changed || smooth != self.texture_smooth {
+                fb.take_dirty_rects();
+                whole = Some(fb.rgba().to_vec());
+            } else if fb.generation() != self.generation {
+                for dirty in fb.take_dirty_rects() {
+                    let mut pixels = Vec::new();
+                    let rect = fb.region_into(dirty, &mut pixels);
+                    if !rect.is_empty() {
+                        parts.push((rect, pixels));
+                    }
+                }
+            }
+            self.generation = fb.generation();
+            // The cursor shape.
+            let generation = state.cursor_generation;
+            match &state.cursor {
+                Some(c) if self.cursor.as_ref().is_none_or(|(g, ..)| *g != generation) => {
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [usize::from(c.width), usize::from(c.height)],
+                        &c.rgba,
+                    );
+                    let texture = ctx.load_texture("vnc-cursor", image, TextureOptions::NEAREST);
+                    self.cursor = Some((generation, texture, c.clone()));
+                }
+                None => self.cursor = None,
+                _ => {}
+            }
+            (w, h)
+        };
+        let uploaded = whole.is_some() || !parts.is_empty();
+        if let Some(pixels) = whole {
+            let image = ColorImage::from_rgba_premultiplied([w, h], &pixels);
             match &mut self.texture {
                 Some(t) => t.set(image, options),
                 None => self.texture = Some(ctx.load_texture("vnc-console", image, options)),
             }
             self.texture_smooth = smooth;
-            self.generation = fb.generation();
-        } else if fb.generation() != self.generation {
-            if let Some(dirty) = fb.take_dirty() {
-                let region = fb.region(dirty);
-                let image = ColorImage::from_rgba_unmultiplied(
-                    [usize::from(dirty.width), usize::from(dirty.height)],
-                    &region,
-                );
-                if let Some(t) = &mut self.texture {
-                    t.set_partial([usize::from(dirty.x), usize::from(dirty.y)], image, options);
-                }
-            }
-            self.generation = fb.generation();
         }
-        // The cursor shape.
-        let generation = state.cursor_generation;
-        match &state.cursor {
-            Some(c) if self.cursor.as_ref().is_none_or(|(g, ..)| *g != generation) => {
-                let image = ColorImage::from_rgba_unmultiplied(
-                    [usize::from(c.width), usize::from(c.height)],
-                    &c.rgba,
+        if let Some(t) = &mut self.texture {
+            for (rect, pixels) in parts {
+                let image = ColorImage::from_rgba_premultiplied(
+                    [usize::from(rect.width), usize::from(rect.height)],
+                    &pixels,
                 );
-                let texture = ctx.load_texture("vnc-cursor", image, TextureOptions::NEAREST);
-                self.cursor = Some((generation, texture, c.clone()));
+                t.set_partial([usize::from(rect.x), usize::from(rect.y)], image, options);
             }
-            None => self.cursor = None,
-            _ => {}
+        }
+        if uploaded {
+            screen.stats().uploaded(started.elapsed());
         }
         let size = Vec2::new(w as f32, h as f32);
         self.texture.as_ref().map(|t| (t.id(), size))
+    }
+
+    /// The session's numbers in the console's top right corner.
+    fn draw_statistics(&mut self, painter: &egui::Painter, rect: Rect) {
+        let fresh = self
+            .statistics_text
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < STATISTICS_EVERY);
+        if !fresh {
+            let lines = statistics_lines(&self.handle.stats());
+            self.statistics_text = Some((std::time::Instant::now(), lines));
+        }
+        let Some((_, lines)) = &self.statistics_text else {
+            return;
+        };
+        let font = egui::FontId::monospace(12.0);
+        let galley = painter.layout_no_wrap(lines.join("\n"), font, Color32::WHITE);
+        let pad = Vec2::splat(6.0);
+        let size = galley.size() + pad * 2.0;
+        let corner = Pos2::new(rect.max.x - size.x - 6.0, rect.min.y + 6.0);
+        let back = Rect::from_min_size(corner, size);
+        // Light text on a dark plate in both themes: it lies on the
+        // guest's screen, not on the window.
+        painter.rect_filled(back, 4.0, Color32::from_rgba_unmultiplied(24, 24, 28, 240));
+        painter.rect_stroke(
+            back,
+            4.0,
+            egui::Stroke::new(1.0, Color32::from_gray(140)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(corner + pad, galley, Color32::WHITE);
     }
 
     /// Draws the console in `ui`'s remaining space and handles its input.
@@ -175,6 +283,8 @@ impl ConsoleView {
             return requests;
         }
         self.drawn_pass = Some(pass);
+        // The session asks for updates at its fastest only while drawn.
+        self.handle.screen().mark_drawn();
         let ppp = ui.ctx().pixels_per_point();
         let Some((texture, fb_size)) = self.upload(ui.ctx(), scale) else {
             ui.allocate_rect(available, Sense::hover());
@@ -203,6 +313,9 @@ impl ConsoleView {
             Color32::WHITE,
         );
         self.image = Some(rect);
+        if self.statistics {
+            self.draw_statistics(&painter, rect.intersect(available));
+        }
         let pressed_on = response.is_pointer_button_down_on();
         if pressed_on || response.clicked() {
             response.request_focus();
@@ -400,6 +513,8 @@ pub struct Consoles {
     pub undocked: BTreeSet<ConsoleKeyOrd>,
     /// The console shown full screen.
     pub fullscreen: Option<ConsoleKey>,
+    /// View > Console Statistics.
+    statistics: bool,
 }
 
 /// A [`ConsoleKey`] that sorts (connection, then the target's reference).
@@ -441,8 +556,17 @@ impl Consoles {
         }
     }
 
+    /// Shows or hides the session's numbers on every console.
+    pub fn set_statistics(&mut self, on: bool) {
+        self.statistics = on;
+        for view in self.views.values_mut() {
+            view.statistics = on;
+        }
+    }
+
     /// The console of `key`, opened if needed.
     pub fn open(&mut self, backend: &BackendHandle, key: &ConsoleKey) -> &mut ConsoleView {
+        let statistics = self.statistics;
         self.views.entry(key.clone()).or_insert_with(|| {
             let (handle, link) = console::pair();
             backend.send(Command::OpenConsole {
@@ -450,7 +574,9 @@ impl Consoles {
                 target: key.1.clone(),
                 link,
             });
-            ConsoleView::new(handle)
+            let mut view = ConsoleView::new(handle);
+            view.statistics = statistics;
+            view
         })
     }
 

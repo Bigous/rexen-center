@@ -134,6 +134,7 @@ pub(crate) enum MenuCommand {
     SelectAll,
     ToggleEvents,
     ToggleTreeOption(TreeOption),
+    ToggleConsoleStatistics,
     /// An operation of the Pool, VM, Server or Storage menu.
     Operation {
         connection: ConnectionId,
@@ -277,12 +278,15 @@ pub struct XenAdminApp {
     /// Check for Updates…, the update button and the Software Update
     /// dialog.
     update: crate::update_ui::UpdateUi,
+    /// Server updates: the Install Updates wizard and the Discard question.
+    host_updates: crate::host_updates_ui::HostUpdatesUi,
 }
 
 /// The views of the notifications area (the original's Alerts and Events).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Notifications {
     Alerts,
+    Updates,
     Events,
 }
 
@@ -332,6 +336,7 @@ impl XenAdminApp {
             vapp: crate::vapp_ui::VAppUi::default(),
             vmss: crate::vmss_ui::VmssUi::default(),
             dr: crate::dr_ui::DrUi::default(),
+            host_updates: crate::host_updates_ui::HostUpdatesUi::default(),
             org: crate::org_ui::OrgUi::default(),
             dev: crate::dev_ui::DevUi::default(),
             last_selection: None,
@@ -404,7 +409,8 @@ impl XenAdminApp {
                 }
                 // The New SR wizard's probes, the pool dialogs' questions.
                 Notification::Precheck { id, result, .. } => {
-                    if !self.dev.on_precheck(&state, id, &result)
+                    if !self.host_updates.on_precheck(id, &result)
+                        && !self.dev.on_precheck(&state, id, &result)
                         && !self.org.on_device_precheck(id, &result)
                         && !self.ha.on_precheck(&state, id, &result)
                         && !self.pool.on_precheck(id, &result)
@@ -467,6 +473,8 @@ impl XenAdminApp {
     /// started from this window once it runs (if it is still selected).
     fn update_consoles(&mut self, state: &AppState) {
         let selected = self.selected_console(state);
+        self.consoles
+            .set_statistics(state.settings.preferences.console_statistics);
         self.consoles
             .retain(selected.as_ref(), |c| state.connection(c).is_some());
         self.console_on_start.append(&mut self.ops.started);
@@ -532,6 +540,7 @@ impl XenAdminApp {
                 &mut self.notifications,
                 [
                     (Notifications::Alerts, alerts_title),
+                    (Notifications::Updates, crate::host_updates_ui::title(state)),
                     (Notifications::Events, strings().events_title.to_owned()),
                 ],
             );
@@ -539,6 +548,9 @@ impl XenAdminApp {
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| match self.notifications {
                     Notifications::Alerts => self.alerts.actions(ui, state),
+                    Notifications::Updates => {
+                        crate::host_updates_ui::actions(ui, state, &self.backend);
+                    }
                     Notifications::Events => events::actions(ui, state, &self.backend),
                 },
             );
@@ -548,6 +560,12 @@ impl XenAdminApp {
         ui.add_space(2.0);
         match self.notifications {
             Notifications::Events => events::show(ui, state, &self.backend),
+            Notifications::Updates => {
+                if let Some(action) = crate::host_updates_ui::show(ui, state) {
+                    self.host_updates.act(action);
+                }
+                state.connections.iter().any(|c| c.updates.checking)
+            }
             Notifications::Alerts => {
                 if let Some(AlertAction::EditAlerts(c, object)) = self.alerts.show(ui, state) {
                     self.edit_alerts(state, c, object);
@@ -879,6 +897,11 @@ impl XenAdminApp {
                 let label = option.label();
                 ui.checkbox(option.value(&mut prefs), label);
             }
+            ui.separator();
+            ui.checkbox(
+                &mut prefs.console_statistics,
+                tab_strings().view_console_statistics,
+            );
             if prefs != state.settings.preferences {
                 self.actions
                     .push(Action::Send(Command::SetPreferences(prefs)));
@@ -918,6 +941,11 @@ impl XenAdminApp {
             self.ops.menu(ui, conn, None, entries, false, &self.backend);
         });
         crate::controls::menu_button(ui, s.menu_tools, |ui| {
+            let install = crate::host_updates_strings::host_updates_strings().menu_install;
+            if ui.button(install).clicked() {
+                self.host_updates.open(self.selected_conn_id(state));
+                ui.close();
+            }
             if ui.button(s.menu_options).clicked() {
                 self.options_open = true;
                 ui.close();
@@ -1041,6 +1069,12 @@ impl XenAdminApp {
                 MenuCommand::ToggleTreeOption(option),
             ));
         }
+        view.push(Item::Separator);
+        view.push(Item::check(
+            tab_strings().view_console_statistics,
+            state.settings.preferences.console_statistics,
+            MenuCommand::ToggleConsoleStatistics,
+        ));
         view.push(Item::Separator);
         view.push(Item::standard(Standard::FullScreen, s.view_full_screen));
         let view = menu(s.menu_view, Role::Other, view);
@@ -1275,6 +1309,12 @@ impl XenAdminApp {
                 let mut prefs = state.settings.preferences.clone();
                 let value = option.value(&mut prefs);
                 *value = !*value;
+                self.actions
+                    .push(Action::Send(Command::SetPreferences(prefs)));
+            }
+            MenuCommand::ToggleConsoleStatistics => {
+                let mut prefs = state.settings.preferences.clone();
+                prefs.console_statistics = !prefs.console_statistics;
                 self.actions
                     .push(Action::Send(Command::SetPreferences(prefs)));
             }
@@ -2224,6 +2264,7 @@ impl XenAdminApp {
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0),
             show_hidden: state.settings.preferences.show_hidden_objects,
+            connection: Some(conn),
         };
         if let (Tab::VmStorage, Subject::Vm(r, vm)) = (self.tab, subject) {
             ScrollArea::vertical()
@@ -2557,6 +2598,9 @@ impl XenAdminApp {
                 ui.add_space(8.0);
                 ui.separator();
                 crate::update_ui::options(ui, &mut preferences.check_for_updates);
+                let u = crate::host_updates_strings::host_updates_strings();
+                ui.checkbox(&mut preferences.check_server_updates, u.options_check)
+                    .on_hover_text(u.options_check_hint);
                 ui.add_space(8.0);
                 ui.separator();
                 match &state.config {
@@ -2758,7 +2802,9 @@ impl eframe::App for XenAdminApp {
         self.ops.windows(&ctx, &state, &self.backend);
         for (c, request) in std::mem::take(&mut self.ops.dialog_requests) {
             if let Some(conn) = state.connection(c) {
-                if crate::migrate_ui::takes(conn, &request) {
+                if matches!(request, DialogRequest::InstallUpdates) {
+                    self.host_updates.open(Some(conn.id));
+                } else if crate::migrate_ui::takes(conn, &request) {
                     self.migrate.open(conn, request);
                 } else if request.is_device() {
                     self.dev.open(conn, request);
@@ -2817,6 +2863,8 @@ impl eframe::App for XenAdminApp {
         self.errors.append(&mut self.vmss.errors);
         self.dr.windows(&ctx, &state, &mut self.ops, &self.backend);
         self.errors.append(&mut self.dr.errors);
+        self.host_updates
+            .windows(&ctx, &state, &mut self.ops, &self.backend);
         for (c, request) in std::mem::take(&mut self.vapp.forwarded) {
             if let Some(conn) = state.connection(c) {
                 self.xva.open(conn, request);
@@ -3078,6 +3126,9 @@ mod tests {
     mod menu_bar;
     // Updates against a fake release server (`app/tests/updates.rs`).
     mod updates;
+    // Server updates: the Updates view and the Install Updates wizard
+    // (`app/tests/host_updates.rs`).
+    mod host_updates;
     // The README screenshots, from the mock (`app/tests/screenshots.rs`;
     // feature `readme-screenshots`).
     #[cfg(feature = "readme-screenshots")]
@@ -3144,6 +3195,7 @@ mod tests {
                 let ctx = cc.egui_ctx.clone();
                 let options = BackendOptions {
                     originator: "xenadmin-ui-test".into(),
+                    updates_auto_check: false,
                     store,
                     event_timeout: 5.0,
                     heartbeat_interval: Duration::from_millis(300),
@@ -3345,6 +3397,7 @@ mod tests {
                 let ctx = cc.egui_ctx.clone();
                 let options = tweak(BackendOptions {
                     originator: "xenadmin-ui-test".into(),
+                    updates_auto_check: false,
                     ..Default::default()
                 });
                 XenAdminApp::new(BackendHandle::spawn(
@@ -3599,6 +3652,7 @@ mod tests {
                 .unwrap()
                 .as_secs() as i64,
             show_hidden: false,
+            connection: None,
         };
         let dump = serde_json::json!({
             "now": ctx.now,

@@ -76,6 +76,8 @@ pub async fn run_stdio(
     let options = BackendOptions {
         originator,
         store,
+        // The MCP server makes only the calls a tool asks for.
+        updates_auto_check: false,
         ..BackendOptions::default()
     };
     let server = McpServer::start(options, config, audit).await;

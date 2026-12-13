@@ -483,6 +483,7 @@ pub(super) fn f14a_run(h: &mut Harness<'_, XenAdminApp>, template: &str) -> Stri
             .unwrap()
             .as_secs() as i64,
         show_hidden: false,
+        connection: None,
     };
     let rows = crate::tabs::memory::memory_rows(ctx, crate::tabs::Subject::Host(&host, &host_rec));
     for row in &rows {

@@ -10,7 +10,9 @@
 //! * the decoders for Raw, CopyRect, RRE, CoRRE, Hextile and ZRLE, plus the
 //!   Cursor, DesktopSize and QEMU Extended Key pseudo-encodings;
 //! * [`framebuffer`]: the RGBA copy of the remote screen with its changed
-//!   region, and the cursor shape;
+//!   rectangles, and the cursor shape;
+//! * [`stats`]: what a session measures about itself (updates, bytes,
+//!   intervals), for the console's statistics;
 //! * [`keymap`]: physical keys and their XT scancodes.
 //!
 //! It ports the original console's `VNCStream.cs`, `KeyMap.cs` and the
@@ -24,13 +26,15 @@ pub mod error;
 pub mod framebuffer;
 pub mod keymap;
 pub mod protocol;
+pub mod stats;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod tunnel;
 
-pub use client::{Input, ServerEvent, ServerInit};
+pub use client::{Input, Options, Pacing, ServerEvent, ServerInit};
 pub use error::{Result, VncError};
 pub use framebuffer::{Cursor, Framebuffer, Screen, ScreenState};
 pub use keymap::KeyCode;
 pub use protocol::Rect;
+pub use stats::{Snapshot, Stats};
 pub use tunnel::{ConsoleLocation, ConsoleStream};

@@ -155,6 +155,12 @@ impl ConsoleHandle {
         self.shared.sessions.load(Ordering::Acquire)
     }
 
+    /// What the current session measured: updates, bytes, intervals and
+    /// times (numbers only). It starts again with every session.
+    pub fn stats(&self) -> xen_vnc::Snapshot {
+        self.shared.screen.stats().snapshot()
+    }
+
     /// Sends input to the guest (dropped while not connected).
     pub fn send(&self, input: Input) {
         self.shared.inputs_sent.fetch_add(1, Ordering::AcqRel);
@@ -391,7 +397,8 @@ async fn run_session(
             on_event(event);
         }
     };
-    let session = xen_vnc::client::run(stream, screen, inputs, &watch);
+    let options = xen_vnc::Options { pacing: pacing() };
+    let session = xen_vnc::client::run_with(stream, screen, inputs, &watch, options);
     tokio::pin!(session);
     tokio::select! {
         r = &mut session => r,
@@ -402,6 +409,26 @@ async fn run_session(
                 Err(VncError::Timeout)
             }
         }
+    }
+}
+
+/// The environment variable that changes when update requests are sent, to
+/// measure one way against another on the same host and link:
+/// `after-decode` (one request after each update, as this console did
+/// before and as the original console) or `on-header` (one request per
+/// update, sent early).
+/// Anything else, or nothing, is the default ([`xen_vnc::Pacing::Paced`]).
+pub const PACING_VARIABLE: &str = "REXEN_CONSOLE_PACING";
+
+fn pacing() -> xen_vnc::Pacing {
+    pacing_named(std::env::var(PACING_VARIABLE).ok().as_deref())
+}
+
+fn pacing_named(name: Option<&str>) -> xen_vnc::Pacing {
+    match name.map(str::trim) {
+        Some("after-decode") => xen_vnc::Pacing::AfterDecode,
+        Some("on-header") => xen_vnc::Pacing::OnHeader,
+        _ => xen_vnc::Pacing::Paced,
     }
 }
 
@@ -538,6 +565,18 @@ mod tests {
         ))
         .unwrap();
         ConnectionModel::from_database(&db)
+    }
+
+    #[test]
+    fn the_pacing_variable_names_the_ways_to_measure_against() {
+        assert_eq!(pacing_named(None), xen_vnc::Pacing::Paced);
+        assert_eq!(pacing_named(Some("")), xen_vnc::Pacing::Paced);
+        assert_eq!(pacing_named(Some("anything")), xen_vnc::Pacing::Paced);
+        assert_eq!(
+            pacing_named(Some(" after-decode ")),
+            xen_vnc::Pacing::AfterDecode
+        );
+        assert_eq!(pacing_named(Some("on-header")), xen_vnc::Pacing::OnHeader);
     }
 
     #[test]

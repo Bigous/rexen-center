@@ -54,6 +54,8 @@
 //! * GPUs and vGPUs, USB pass-through, vTPM operations, memory ranges and
 //!   the guest agent's Remote Desktop switch, with an optional device
 //!   fixture (see [`devices`]);
+//! * server updates: the `updater.py` host plugin and restarts that move a
+//!   server's clocks (see [`host_updates`]);
 //! * disaster recovery between mock pools: database replication to shared
 //!   SRs, `DR_task`, metadata sessions and `VM.recover` /
 //!   `VM_appliance.recover` (see [`dr`]).
@@ -80,6 +82,7 @@ pub mod appliance;
 pub mod devices;
 pub mod dr;
 pub mod ha;
+pub mod host_updates;
 pub mod migrate;
 pub mod networking;
 pub mod ops;
@@ -629,6 +632,54 @@ impl MockServer {
         self.state.db().rrd_clock_offset += seconds;
     }
 
+    /// The packages `updater.py` reports as pending on `host`: `(name,
+    /// version, release)` each.
+    pub fn set_pending_updates(&self, host: &str, packages: &[(&str, &str, &str)]) {
+        let packages = packages
+            .iter()
+            .map(|(n, v, r)| ((*n).to_owned(), (*v).to_owned(), (*r).to_owned()))
+            .collect();
+        self.state
+            .db()
+            .updates
+            .pending
+            .insert(host.to_owned(), packages);
+    }
+
+    /// The next `calls` calls of `updater.py` answer that it is busy.
+    pub fn set_updater_busy(&self, calls: u32) {
+        self.state.db().updates.busy = calls;
+    }
+
+    /// Whether `check_update` and `update` fail on `host` (its repositories
+    /// cannot be reached).
+    pub fn fail_updates_on(&self, host: &str, fail: bool) {
+        let mut db = self.state.db();
+        db.updates.failing.retain(|h| h != host);
+        if fail {
+            db.updates.failing.push(host.to_owned());
+        }
+    }
+
+    /// Whether `host` stays down after its next restart.
+    pub fn keep_down_after_reboot(&self, host: &str, down: bool) {
+        let mut db = self.state.db();
+        db.updates.stay_down.retain(|h| h != host);
+        if down {
+            db.updates.stay_down.push(host.to_owned());
+        }
+    }
+
+    /// The servers `updater.py` updated, in order.
+    pub fn updates_installed(&self) -> Vec<String> {
+        self.state.db().updates.installed.clone()
+    }
+
+    /// The servers restarted with `host.reboot`, in order.
+    pub fn host_reboots(&self) -> Vec<String> {
+        self.state.db().updates.reboots.clone()
+    }
+
     /// The `host.call_plugin` calls so far, `(plugin, function)`.
     pub fn plugin_calls(&self) -> Vec<(String, String)> {
         self.state.db().plugin_calls.clone()
@@ -954,6 +1005,7 @@ impl State {
             appliance: appliance::World::default(),
             vmss: vmss::World::default(),
             dr: dr::World::default(),
+            updates: host_updates::World::default(),
         };
         db.init_sr_ops();
         db.init_vif_ops();
@@ -1074,9 +1126,32 @@ struct Db {
     vmss: vmss::World,
     /// Disaster recovery.
     dr: dr::World,
+    /// Server updates.
+    updates: host_updates::World,
 }
 
 impl Db {
+    /// `host.call_plugin(host, plugin, function, args)`.
+    fn plugin_call(&mut self, params: &[Value]) -> Reply {
+        let (plugin, function) = (str_param(params, 2), str_param(params, 3));
+        self.plugin_calls
+            .push((plugin.to_owned(), function.to_owned()));
+        match (plugin, function) {
+            ("perfmon", "refresh" | "start" | "stop") => Ok(json!("")),
+            ("nrpe", f) => {
+                let host = str_param(params, 1).to_owned();
+                let args = params.get(4).cloned().unwrap_or(json!({}));
+                self.nrpe_call(&host, f, &args)
+            }
+            ("trim", "do_trim") => self.trim(params),
+            ("updater.py", f) => {
+                let host = str_param(params, 1).to_owned();
+                self.updater_call(&host, f)
+            }
+            _ => api_error("XENAPI_MISSING_PLUGIN", &[plugin]),
+        }
+    }
+
     /// Makes every console's `location` point at this server.
     fn point_consoles_at(&mut self, base: &str) {
         self.console_base = base.to_owned();
@@ -1853,20 +1928,20 @@ async fn dispatch(state: &Arc<State>, method: &str, params: &[Value]) -> Reply {
                 api_error("HANDLE_INVALID", &["message", &r])
             }
         }
-        "host.call_plugin" => {
-            let (plugin, function) = (str_param(params, 2), str_param(params, 3));
-            db.plugin_calls
-                .push((plugin.to_owned(), function.to_owned()));
-            match (plugin, function) {
-                ("perfmon", "refresh" | "start" | "stop") => Ok(json!("")),
-                ("nrpe", f) => {
-                    let host = str_param(params, 1).to_owned();
-                    let args = params.get(4).cloned().unwrap_or(json!({}));
-                    db.nrpe_call(&host, f, &args)
-                }
-                ("trim", "do_trim") => db.trim(params),
-                _ => api_error("XENAPI_MISSING_PLUGIN", &[plugin]),
-            }
+        "host.call_plugin" => db.plugin_call(params),
+        "Async.host.call_plugin" => {
+            let work = match failure {
+                Some(error) => ops::Work::Fail(error),
+                None => ops::Work::Call {
+                    class: "host".to_owned(),
+                    call: "call_plugin".to_owned(),
+                    params: params.to_vec(),
+                },
+            };
+            drop(db);
+            let task = spawn_task(state, method, work);
+            state.changed.notify_waiters();
+            return Ok(json!(task));
         }
         "host.get_servertime" => {
             let host = str_param(params, 1);
@@ -2019,7 +2094,11 @@ fn run_task(state: &Arc<State>, task: String, steps: u32, step: Duration, work: 
                         class,
                         call,
                         params,
-                    } => match db.provisioning_call(class, call, params) {
+                    } => match if class == "host" && call == "call_plugin" {
+                        Some(db.plugin_call(params))
+                    } else {
+                        db.provisioning_call(class, call, params)
+                    } {
                         Some(Ok(value)) => {
                             let result = match value.as_str() {
                                 Some(r) if !r.is_empty() => format!(

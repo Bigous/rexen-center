@@ -155,6 +155,110 @@ fn mock_harness(runtime: &tokio::runtime::Runtime) -> (MockServer, Harness<'stat
     (server, harness)
 }
 
+/// The texts painted over (inside) `image`.
+fn texts_over(h: &Harness<'_, XenAdminApp>, image: egui::Rect) -> Vec<String> {
+    fn walk(shape: &egui::Shape, image: egui::Rect, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, image, out)),
+            egui::Shape::Text(t) if image.contains(t.pos) => out.push(t.galley.text().to_owned()),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for c in &h.output().shapes {
+        walk(&c.shape, image, &mut out);
+    }
+    out
+}
+
+/// View > Console Statistics: off by default, remembered in the settings,
+/// and then the session's numbers lie in the console's corner. Changes in
+/// two corners of the guest's screen are uploaded as two rectangles and
+/// counted.
+#[test]
+fn console_statistics_are_shown_when_asked_and_count_what_arrives() {
+    let runtime = runtime();
+    let (server, mut harness) = mock_harness(&runtime);
+    let t = tab_strings();
+    let conn = first_conn(&harness).unwrap().id;
+    let vm = Ref::<Vm>::new("OpaqueRef:vm-0001");
+    let key: ConsoleKey = (conn, ConsoleTarget::Vm(vm.clone()));
+    let guest = server.console(vm.as_str());
+
+    harness.state_mut().selection = Some(Selection::Vm(conn, vm.clone()));
+    settle(&mut harness);
+    click_first(&mut harness, t.tab_console);
+    step_until(&mut harness, "the guest's screen", |h| connected(h, &key));
+    let prefix = t.con_stats_encoding.split('{').next().unwrap();
+    let shown = |h: &Harness<'_, XenAdminApp>| {
+        texts_over(h, image_rect(h, &key))
+            .iter()
+            .any(|text| text.contains(prefix))
+    };
+    assert!(
+        !harness
+            .state()
+            .backend
+            .state()
+            .settings
+            .preferences
+            .console_statistics
+    );
+    assert!(!shown(&harness));
+
+    super::xva::open_menu(&mut harness, strings().menu_view);
+    harness.get_by_label(t.view_console_statistics).click();
+    step_until(&mut harness, "the preference", |h| {
+        h.state()
+            .backend
+            .state()
+            .settings
+            .preferences
+            .console_statistics
+    });
+    step_until(&mut harness, "the statistics", |h| shown(h));
+    let text = texts_over(&harness, image_rect(&harness, &key)).join("\n");
+    assert!(text.contains("ZRLE"), "{text}");
+
+    // Two corners change at once: both arrive, as two uploads' worth of
+    // rectangles rather than the whole screen.
+    let before = view(&harness, &key).unwrap().handle.stats();
+    guest.fill(xen_vnc::Rect::new(0, 470, 10, 10), [10, 200, 30]);
+    guest.fill(xen_vnc::Rect::new(630, 0, 10, 10), [200, 10, 30]);
+    step_until(&mut harness, "both corners", |h| {
+        view(h, &key).is_some_and(|v| {
+            let state = v.handle.screen().lock();
+            state.framebuffer.pixel(5, 475) == Some([10, 200, 30, 255])
+                && state.framebuffer.pixel(635, 5) == Some([200, 10, 30, 255])
+        })
+    });
+    step_until(&mut harness, "the upload", |h| {
+        view(h, &key).is_some_and(|v| v.handle.stats().uploads > before.uploads)
+    });
+    let after = view(&harness, &key).unwrap().handle.stats();
+    assert!(after.updates > before.updates);
+    assert!(after.bytes > before.bytes);
+    assert!(after.requests > before.requests);
+    // The view reported its drawings, so the session knows it is shown.
+    assert!(view(&harness, &key).unwrap().handle.screen().is_shown());
+    // Nothing is left to upload.
+    assert!(
+        view(&harness, &key)
+            .unwrap()
+            .handle
+            .screen()
+            .lock()
+            .framebuffer
+            .take_dirty_rects()
+            .is_empty()
+    );
+
+    // Off again: the numbers go away.
+    super::xva::open_menu(&mut harness, strings().menu_view);
+    harness.get_by_label(t.view_console_statistics).click();
+    step_until(&mut harness, "the statistics gone", |h| !shown(h));
+}
+
 /// The Console tab of a running VM against the mock: the guest's screen,
 /// keys as scancodes (US and ABNT2 positions), Ctrl+Alt+Del (button and
 /// shortcut), the mouse on the pixel under it while scaled, clipboard,

@@ -86,6 +86,7 @@ fn sized_screenshot_harness(
             let ctx = cc.egui_ctx.clone();
             let options = BackendOptions {
                 originator: "rexen-readme-screenshots".into(),
+                updates_auto_check: false,
                 store: Arc::new(Store::default()),
                 perf_interval: Duration::from_millis(200),
                 ..Default::default()
@@ -283,6 +284,58 @@ fn readme_screenshots() {
 /// REXEN_SCREENSHOTS_DIR=/some/dir cargo test -p xenadmin \
 ///   --features readme-screenshots small_window_screenshots -- --ignored --nocapture
 /// ```
+/// The console with View > Console Statistics on (dark), while the guest's
+/// screen keeps changing.
+#[test]
+#[ignore = "writes a screenshot to REXEN_SCREENSHOTS_DIR (mock server only)"]
+fn console_statistics_screenshot() {
+    let dir =
+        PathBuf::from(std::env::var("REXEN_SCREENSHOTS_DIR").expect("set REXEN_SCREENSHOTS_DIR"));
+    std::fs::create_dir_all(&dir).expect("the screenshot folder");
+    let runtime = runtime();
+    let server = runtime.block_on(MockServer::start(false));
+    let mut h = screenshot_harness(&runtime);
+    let (width, height) = (720, 400);
+    let console = server.console(DB);
+    console.resize(width, height);
+    console.set_qemu_pacing(true);
+    paint_console(&console, &console_pixels(width, height));
+
+    set_theme(&mut h, ThemeSetting::Dark);
+    connect_through_dialog(&mut h, &server.address(), xapi_mock::PASSWORD);
+    step_until(&mut h, "tree", |h| {
+        h.query_by_label("Lab Pool").is_some()
+            && first_conn(h).is_some_and(|c| c.status.is_connected())
+    });
+    let conn = first_conn(&h).unwrap().id;
+    let mut p = h.state().backend.state().settings.preferences.clone();
+    p.console_statistics = true;
+    h.state().backend.send(Command::SetPreferences(p));
+    let vm = Ref::<Vm>::new(DB);
+    let key: ConsoleKey = (conn, ConsoleTarget::Vm(vm.clone()));
+    select(&mut h, Selection::Vm(conn, vm));
+    click_first(&mut h, strings().action_start);
+    step_until(&mut h, "db-01 running", |_| {
+        server.vm_power_state(DB) == "Running"
+    });
+    settle(&mut h);
+    if h.state().tab != Tab::Console {
+        tab(&mut h, tab_strings().tab_console);
+    }
+    step_until(&mut h, "the guest's screen", |h| connected(h, &key));
+    // A cursor block blinking for three seconds, so there are numbers.
+    let started = std::time::Instant::now();
+    let mut on = false;
+    while started.elapsed() < Duration::from_secs(3) {
+        on = !on;
+        let shade = if on { 230 } else { 0 };
+        console.fill(xen_vnc::Rect::new(8, 380, 8, 14), [shade; 3]);
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    shoot(&mut h, &dir, "console-statistics-dark.png");
+}
+
 #[test]
 #[ignore = "writes a screenshot to REXEN_SCREENSHOTS_DIR"]
 fn small_window_screenshots() {
@@ -751,4 +804,91 @@ fn graph_screenshots() {
     shoot(&mut h, &dir, "storage-sr-dark.png");
     set_theme(&mut h, ThemeSetting::Light);
     shoot(&mut h, &dir, "storage-sr-light.png");
+}
+
+/// The server updates' screens, for the pull request (not in the README):
+/// the Updates view, and the Install Updates wizard on its Update Mode,
+/// Prechecks (a VM that cannot move, answered) and Summary pages.
+#[test]
+#[ignore = "writes the server update screenshots to REXEN_SCREENSHOTS_DIR (mock server only)"]
+fn host_updates_screenshots() {
+    use crate::host_updates_strings::host_updates_strings;
+    use crate::host_updates_ui::Page;
+    const POOL: &str = "OpaqueRef:pool-0001";
+    const H1: &str = "OpaqueRef:host-0001";
+    const H2: &str = "OpaqueRef:host-0002";
+    let dir =
+        PathBuf::from(std::env::var("REXEN_SCREENSHOTS_DIR").expect("set REXEN_SCREENSHOTS_DIR"));
+    std::fs::create_dir_all(&dir).expect("the screenshot folder");
+    let runtime = runtime();
+    let server = runtime.block_on(MockServer::start(false));
+    server.set_field("host", H2, "enabled", serde_json::json!(true));
+    server.set_field("host", H2, "other_config", serde_json::json!({}));
+    server.set_task_timing(2, Duration::from_millis(20));
+    server.set_pending_updates(
+        H1,
+        &[
+            ("kernel", "4.19.19", "8.0.44.1.xcpng8.3"),
+            ("xapi-core", "25.6.0", "1.9.xcpng8.3"),
+            ("xen-hypervisor", "4.17.5", "15.1.xcpng8.3"),
+        ],
+    );
+    server.set_pending_updates(H2, &[("kernel", "4.19.19", "8.0.44.1.xcpng8.3")]);
+    let allowed = serde_json::json!(["clean_shutdown", "hard_shutdown", "suspend"]);
+    server.set_field("vm", "OpaqueRef:vm-web", "allowed_operations", allowed);
+    let mut h = screenshot_harness(&runtime);
+    let s = host_updates_strings();
+    let n = crate::net_strings::net_strings();
+    for (theme, suffix) in [(ThemeSetting::Light, "light"), (ThemeSetting::Dark, "dark")] {
+        set_theme(&mut h, theme);
+        if first_conn(&h).is_none() {
+            connect_through_dialog(&mut h, &server.address(), xapi_mock::PASSWORD);
+            step_until(&mut h, "tree", |h| {
+                h.query_by_label("Lab Pool").is_some()
+                    && first_conn(h).is_some_and(|c| c.rbac.is_some())
+            });
+        }
+        let conn = first_conn(&h).unwrap().id;
+        select(&mut h, Selection::Pool(conn, Ref::new(POOL)));
+        h.state_mut().events_open = true;
+        h.state_mut().notifications = Notifications::Updates;
+        h.state()
+            .backend
+            .send(Command::CheckHostUpdates { connection: conn });
+        step_until(&mut h, "checked", |h| {
+            first_conn(h).is_some_and(|c| c.updates.hosts.len() == 2 && !c.updates.checking)
+        });
+        shoot(&mut h, &dir, &format!("updates-view-{suffix}.png"));
+        h.state_mut().host_updates.open(Some(conn));
+        settle(&mut h);
+        press(&mut h, n.next);
+        shoot(&mut h, &dir, &format!("updates-wizard-mode-{suffix}.png"));
+        press(&mut h, n.next);
+        step_until(&mut h, "prechecks", |h| {
+            h.state()
+                .host_updates
+                .wizard
+                .as_ref()
+                .is_some_and(|w| w.checks.is_some())
+        });
+        shoot(
+            &mut h,
+            &dir,
+            &format!("updates-wizard-prechecks-{suffix}.png"),
+        );
+        if suffix == "dark" {
+            press(&mut h, s.halt_suspend);
+            press(&mut h, s.button_install);
+            step_until(&mut h, "summary", |h| {
+                h.state()
+                    .host_updates
+                    .wizard
+                    .as_ref()
+                    .is_some_and(|w| w.page == Page::Summary)
+            });
+            shoot(&mut h, &dir, "updates-wizard-summary-dark.png");
+        }
+        h.state_mut().host_updates.wizard = None;
+        settle(&mut h);
+    }
 }

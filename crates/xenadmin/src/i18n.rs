@@ -394,6 +394,7 @@ pub fn describe_xapi_error_in(conn: Option<&ConnectionView>, error: &xapi::Error
             .or_else(|| crate::xva_strings::xva_error(code, params))
             .or_else(|| crate::ovf_strings::ovf_error(code, params))
             .or_else(|| crate::cpm_strings::cpm_error(code, params))
+            .or_else(|| crate::host_updates_strings::updates_error(code, params))
             .or_else(|| {
                 (code == xen_core::dr::NOTHING_TO_START).then(|| {
                     crate::dr_strings::dr_strings()
@@ -576,6 +577,7 @@ pub fn operation_title(kind: &OperationKind, server: &str) -> String {
         OperationKind::Dr(kind) => crate::dr_strings::dr_title(kind),
         OperationKind::Org(kind) => crate::org_strings::org_title(kind),
         OperationKind::Device(kind) => crate::dev_strings::device_title(kind),
+        OperationKind::HostUpdates(kind) => crate::host_updates_strings::updates_title(kind),
     }
 }
 
@@ -722,6 +724,9 @@ fn provision_title(kind: &ProvisionKind) -> String {
 
 /// What a running operation is doing now.
 pub fn operation_step(step: &OperationStep) -> String {
+    if let OperationStep::Update(step) = step {
+        return crate::host_updates_strings::updates_step(step);
+    }
     if let Some(text) = crate::ovf_strings::ovf_step(step) {
         return text;
     }

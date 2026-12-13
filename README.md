@@ -1,5 +1,5 @@
 <!--
-  The download links below name the release version (v0.4.1); update them
+  The download links below name the release version (v0.5.0); update them
   together with the workspace version in Cargo.toml at each release.
   Screenshots: docs/screenshots/, rendered from the mock server (see
   "Development and tests").
@@ -60,6 +60,8 @@
   scancodes so the guest's own keyboard layout applies, clipboard both ways.
 - 📈 **Performance graphs and alerts** from XAPI's round-robin databases, with the
   original's zoom levels and alert settings.
+- 🩹 **Server updates**: what each XCP-ng server has pending, and a rolling pool
+  update that restarts one server at a time while the VMs keep running.
 - 🤖 **MCP server** (`rexencenter --mcp`): let an AI assistant read your pools and,
   only for the VMs you allow, start, stop and snapshot them.
 - 🎨 Light and dark themes, native file dialogs, a single binary per platform.
@@ -79,19 +81,19 @@
 
 ## Download
 
-Version **0.4.1** — [all releases](https://github.com/carcamano/rexen-center/releases) · [release notes](https://github.com/carcamano/rexen-center/releases/tag/v0.4.1) ·
-[`SHA256SUMS`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/SHA256SUMS) ·
-[`SHA256SUMS.minisig`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/SHA256SUMS.minisig)
+Version **0.5.0** — [all releases](https://github.com/carcamano/rexen-center/releases) · [release notes](https://github.com/carcamano/rexen-center/releases/tag/v0.5.0) ·
+[`SHA256SUMS`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/SHA256SUMS) ·
+[`SHA256SUMS.minisig`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/SHA256SUMS.minisig)
 
 | Platform | File | Kind |
 |---|---|---|
-| 🍎 macOS 11+ — Apple Silicon | [`rexen-center-0.4.1-macos-arm64.dmg`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/rexen-center-0.4.1-macos-arm64.dmg) | disk image |
-| 🍎 macOS 11+ — Intel | [`rexen-center-0.4.1-macos-x86_64.dmg`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/rexen-center-0.4.1-macos-x86_64.dmg) | disk image |
-| 🪟 Windows 10 / 11 — x64 | [`rexen-center-0.4.1-windows-x64.msi`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/rexen-center-0.4.1-windows-x64.msi) | installer |
-| 🪟 Windows 10 / 11 — x64 | [`rexen-center-0.4.1-windows-x64.zip`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/rexen-center-0.4.1-windows-x64.zip) | portable |
-| 🐧 Debian 12+, Ubuntu 22.04+ — x86_64 | [`rexen-center_0.4.1-1_amd64.deb`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/rexen-center_0.4.1-1_amd64.deb) | package |
-| 🐧 Fedora — x86_64 | [`rexen-center-0.4.1-1.x86_64.rpm`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/rexen-center-0.4.1-1.x86_64.rpm) | package |
-| 🐧 Other Linux — x86_64, glibc 2.35+ | [`rexen-center-0.4.1-linux-x86_64.tar.gz`](https://github.com/carcamano/rexen-center/releases/download/v0.4.1/rexen-center-0.4.1-linux-x86_64.tar.gz) | archive |
+| 🍎 macOS 11+ — Apple Silicon | [`rexen-center-0.5.0-macos-arm64.dmg`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/rexen-center-0.5.0-macos-arm64.dmg) | disk image |
+| 🍎 macOS 11+ — Intel | [`rexen-center-0.5.0-macos-x86_64.dmg`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/rexen-center-0.5.0-macos-x86_64.dmg) | disk image |
+| 🪟 Windows 10 / 11 — x64 | [`rexen-center-0.5.0-windows-x64.msi`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/rexen-center-0.5.0-windows-x64.msi) | installer |
+| 🪟 Windows 10 / 11 — x64 | [`rexen-center-0.5.0-windows-x64.zip`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/rexen-center-0.5.0-windows-x64.zip) | portable |
+| 🐧 Debian 12+, Ubuntu 22.04+ — x86_64 | [`rexen-center_0.5.0-1_amd64.deb`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/rexen-center_0.5.0-1_amd64.deb) | package |
+| 🐧 Fedora — x86_64 | [`rexen-center-0.5.0-1.x86_64.rpm`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/rexen-center-0.5.0-1.x86_64.rpm) | package |
+| 🐧 Other Linux — x86_64, glibc 2.35+ | [`rexen-center-0.5.0-linux-x86_64.tar.gz`](https://github.com/carcamano/rexen-center/releases/download/v0.5.0/rexen-center-0.5.0-linux-x86_64.tar.gz) | archive |
 
 The packages are built by GitHub Actions from the tagged source
 ([`.github/workflows/release.yml`](.github/workflows/release.yml)). Check them with
@@ -154,7 +156,7 @@ SmartScreen may say **"Windows protected your PC"**: click **More info**, then
 <summary><b>🐧 Debian and Ubuntu</b> — the <code>.deb</code> package</summary>
 
 ```sh
-sudo apt install ./rexen-center_0.4.1-1_amd64.deb
+sudo apt install ./rexen-center_0.5.0-1_amd64.deb
 ```
 
 apt pulls in the libraries it needs. Remove it with `sudo apt remove rexen-center`.
@@ -165,7 +167,7 @@ apt pulls in the libraries it needs. Remove it with `sudo apt remove rexen-cente
 <summary><b>🐧 Fedora</b> — the <code>.rpm</code> package</summary>
 
 ```sh
-sudo dnf install ./rexen-center-0.4.1-1.x86_64.rpm
+sudo dnf install ./rexen-center-0.5.0-1.x86_64.rpm
 ```
 
 Remove it with `sudo dnf remove rexen-center`.
@@ -176,8 +178,8 @@ Remove it with `sudo dnf remove rexen-center`.
 <summary><b>🐧 Other Linux</b> — the <code>.tar.gz</code> archive</summary>
 
 ```sh
-tar xzf rexen-center-0.4.1-linux-x86_64.tar.gz
-rexen-center-0.4.1/bin/rexencenter
+tar xzf rexen-center-0.5.0-linux-x86_64.tar.gz
+rexen-center-0.5.0/bin/rexencenter
 ```
 
 Copy `share/` to `~/.local/share` for the menu entry and icon. It needs glibc 2.35 or
@@ -387,7 +389,22 @@ questions and messages. Open an area to see what works:
   link while the VM runs, shows the original's messages when it is shut
   down, suspended or paused (with "Click here to start it" / "resume it"),
   and the window **switches to the Console tab** when a VM started or
-  resumed from it begins to run;
+  resumed from it begins to run. Over a link with latency (a VPN) the
+  console **keeps an update request pending at the server** (this
+  console's own): QEMU's VNC server sends updates only from a timer, to a
+  client whose request arrived before the tick, and slows the timer down
+  when a tick has changes and no request. So the next request leaves as
+  soon as an update's header is read, and while the console is in use (an
+  update or input in the last 2 seconds) and drawn, one more every 20 ms;
+  a quiet or hidden console sends none by itself, and the text consoles of
+  dom0 and PV guests, which answer each request at once, get one request
+  per update. **View > Console Statistics** shows the session's numbers in
+  the console's corner (updates and kilobytes per second, the interval
+  between updates, decoding and drawing time, the encoding); the same
+  numbers go to the log at `debug` level (`RUST_LOG=xen_vnc=debug`) every
+  5 seconds and when the session ends. To compare on a real host, start
+  with `REXEN_CONSOLE_PACING=after-decode` (one request after each update,
+  as the original and as before) or `on-header`;
 - **external consoles**: Launch SSH Console on the Console tab (Linux VMs
   with an address, and servers) runs the platform's terminal with `ssh
   root@<address>`, or PuTTY or an OpenSSH binary set in Options > External
@@ -633,6 +650,78 @@ questions and messages. Open an area to see what works:
 </details>
 
 <details>
+<summary><b>🩹 Server updates and rolling pool update</b></summary>
+
+This console's own (the original never handled XCP-ng's updates; not to be
+confused with [Updates](#updates), which is about this application):
+
+- **what is pending**: each server is asked through XCP-ng's `updater.py`
+  host plugin (`check_update`, installed on every XCP-ng 8.2 and 8.3
+  server) for the packages that have an update. The **Updates** view of the
+  notifications area (next to Alerts and Events) shows, per pool or
+  standalone server, how many servers have updates and how many packages,
+  each server's packages and new versions, when it was checked, and a pool
+  whose servers are not at the same level; **Check Now** asks again. A
+  server that cannot reach its repositories shows the error, never "up to
+  date". The General tab of a pool and of a server has an **Updates** row.
+  A server that was updated but not restarted shows **restart required**
+  (the install time is kept in the host's
+  `other_config["rpm_patch_installation_time"]` and compared with its
+  `boot_time`, as Xen Orchestra does, so both tools agree);
+- servers are checked about ten seconds after connecting and then daily,
+  unless **Options › Check servers for updates** is off (the servers contact
+  their repositories for it). A role that may not call host plugins is not
+  asked, and the view says so;
+- the **Install Updates** wizard (Tools menu, the Pool and Server menus,
+  the Updates view): **Select Servers** (a pool is updated whole),
+  **Permissions** (a restricted role; blocking), **Update Mode**,
+  **Prechecks**, **Install** (the progress, per server, with Cancel) and
+  **Summary**. Modes: a **rolling pool update** (on a standalone server:
+  install and restart it), or **install only, restart later**;
+- the **prechecks**: every server live; `check_update` answered on each; the
+  VMs that cannot be migrated off a server that will restart
+  (`host.get_vms_which_prevent_evacuation`: local storage, pass-through
+  devices, no other server with the memory…), each with its answer — shut
+  down and start afterwards, or suspend and resume afterwards, also for
+  all of them at once; HA, turned off for the duration when the box is
+  ticked; a server in maintenance mode (updated and restarted too, left
+  disabled); other tasks running on the pool; a rolling update already
+  recorded. **Check Again** asks anew; Install is offered only when nothing
+  blocking is left;
+- the **rolling pool update**, as Xen Orchestra's: HA is turned off (its
+  heartbeat SRs, configuration and tolerance remembered); every server
+  gets its updates, the coordinator first, so a failed install stops with
+  every server still up; then one server at a time, the coordinator
+  first: its chosen VMs shut down or suspended, `host.disable`,
+  `host.evacuate`, `host.reboot`, the wait for it to come back (20 minutes
+  by default, set on the Update Mode page), `host.enable`, its VMs started
+  or resumed; then every VM migrated back to the server it was on (a
+  checkbox); HA turned on again. The coordinator's restart drops the
+  connection: the run waits for it and goes on. A failure stops the run
+  where it is, never moving on to the next server by itself. **Cancel**
+  stops after the current step: a server is never left half-updated or in
+  the middle of a restart;
+- **Resume**: each step is first recorded on the pool
+  (`other_config["rexen-center.rolling_update"]`), so a run survives the
+  application closing. A pool with a record shows it in the Updates view
+  with **Resume...** (the wizard, its prechecks again, then only what is
+  left) and **Discard** (asked first: the servers the run disabled are
+  enabled, the VMs it stopped are started or resumed, HA turned on again
+  when asked, the record removed). A record written by a newer version of
+  the format is shown and can be discarded, not resumed.
+
+Not done: major version upgrades from installation media, XenServer's
+`pool.repository` updates and Citrix hotfixes, choosing packages,
+repositories or proxies, updating guest tools, scheduling an update for
+later, and ejecting a local ISO from the wizard (shut the VM down or
+suspend it there, or eject it first). A run started with another user's
+credentials (role elevation) has that one session only and cannot outlive
+the coordinator's restart: log in as a pool administrator for a rolling
+update. The MCP server never checks or installs updates.
+
+</details>
+
+<details>
 <summary><b>📦 Import, export and migration</b></summary>
 
 - **XVA export and import**, as the original's wizards: **Export...** (VM
@@ -847,7 +936,14 @@ without its Windows keyboard hook; use the buttons and Ctrl+Alt+Insert.
 egui reports numpad keys as their main-keyboard twins (same characters,
 other scancodes), and gives no key event for numpad `*` and `.` on some
 platforms. A VNC password (a guest's own VNC server) is not supported: XAPI
-consoles never ask for one.
+consoles never ask for one. Over a slow link a floor remains whatever the
+client does: a key press shows one round trip, plus one tick of the
+server's timer (30 ms at best), plus one frame later. After a quiet moment
+QEMU's timer has slowed down (up to 3 seconds between ticks) and only
+input puts it back, so output that starts by itself can appear late; this
+console sends no fake input to prevent it. The server's encodings limit
+the rest: XCP-ng's QEMU sends no lossy (JPEG) updates, and this console
+asks for full colour.
 
 </details>
 
@@ -1248,7 +1344,12 @@ end to end:
   (`xen_vnc::testing::MockConsole`, served by the mock XAPI behind
   `CONNECT /console` with the session cookie checked); the scancode of every
   key position the US and ABNT2 layouts use, checked against the Linux
-  keymaps of those layouts; the backend console reconnecting after a reboot
+  keymaps of those layouts; the pacing of update requests against the fake
+  console pacing itself as QEMU does, over a link with latency on tokio's
+  paused clock (the rate with 0 to 50 ms each way, an idle, a hidden and a
+  text console sending nothing by themselves, the full request after a
+  resize, and that only message types QEMU knows are ever sent); the
+  session's statistics; the backend console reconnecting after a reboot
   and a toolstack restart, waiting while the VM is halted, and the dom0
   console in keysym mode; and in the window: the Console tab, keys (US and
   ABNT2 positions, Tab and arrows kept from egui), the mouse landing on the
@@ -1456,6 +1557,27 @@ end to end:
   Updates…, the Options setting, Restart Now closing the window as Quit
   does, and an unsigned or badly signed release offering only its page with
   the reason;
+- the server updates (`crates/xen-core/src/host_updates.rs`,
+  `crates/xen-core/tests/host_updates.rs` and
+  `crates/xenadmin/src/app/tests/host_updates.rs` in the window), against the
+  mock's `updater.py` plugin (pending packages per server, a busy plugin, a
+  failing `yum`) and its restarts (new clocks, a coordinator whose restart
+  forgets every session, a server that stays down): the plugin's answer
+  read and a busy plugin asked again; a role that is not asked; "restart
+  required"; an install without restarts; a rolling update of three
+  servers with every install before any restart, the coordinator first,
+  each server restarted once, no VM stopped and each back on its server,
+  the connection surviving the coordinator's restart; HA turned off and
+  put back with its tolerance; a VM that cannot move stopping the run with
+  the server enabled again, then shut down and started as the wizard
+  chose; a failed install before any restart; Cancel between steps
+  without cancelling the task under way; a server that does not come back
+  in time, then Resume from another console doing only what is left; a
+  record of a newer format refused, Discard removing it; the check after
+  connecting and its preference; and in the window the Updates view, the
+  General tab's row, the wizard through a rolling update, a precheck that
+  blocks until answered, and an interrupted run offered again and
+  discarded;
 - that the committed generated code matches the pinned datamodel.
 
 A read-only check of the real window code against a real host (it types the

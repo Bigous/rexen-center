@@ -390,6 +390,7 @@ mod tests {
         // The host-internal network appears with hidden objects on.
         let hidden = Ctx {
             show_hidden: true,
+            connection: None,
             ..ctx(&m)
         };
         assert!(

@@ -67,7 +67,31 @@ async fn logs_never_contain_passwords_or_session_refs() {
         server.console("OpaqueRef:vm-db").scancodes().len() == 6
     })
     .await;
+    // Clipboard text both ways and a painted screen: the console's
+    // statistics are logged, and hold none of it.
+    console.send(xen_vnc::Input::CutText("clipboard-to-the-guest".into()));
+    server
+        .console("OpaqueRef:vm-db")
+        .cut_text("clipboard-from-the-guest");
+    server
+        .console("OpaqueRef:vm-db")
+        .fill(xen_vnc::Rect::new(0, 0, 32, 32), [201, 202, 203]);
+    wait_until("clipboard and pixels", || {
+        server.console("OpaqueRef:vm-db").cut_texts().len() == 1
+            && console.screen().lock().framebuffer.pixel(5, 5) == Some([201, 202, 203, 255])
+            && console
+                .take_events()
+                .iter()
+                .any(|e| matches!(e, xen_core::console::ConsoleEvent::CutText(_)))
+    })
+    .await;
+    let stats = console.stats();
+    assert!(stats.updates >= 2 && stats.bytes > 0 && stats.requests >= 2);
     drop(console);
+    wait_until("console closed", || {
+        server.console("OpaqueRef:vm-db").active_sessions() == 0
+    })
+    .await;
     // Performance data: the RRD requests carry the session reference in
     // their query string.
     let (perf, link) = xen_core::performance::pair();
@@ -124,6 +148,13 @@ async fn logs_never_contain_passwords_or_session_refs() {
     assert!(log.contains("connected"), "nothing captured");
     assert!(log.contains("xapi call"), "call tracing not captured");
     assert!(log.contains("console"), "console tracing not captured");
+    assert!(
+        log.contains("console statistics") && log.contains("updates_per_second"),
+        "console statistics not captured"
+    );
+    for text in ["clipboard-to-the-guest", "clipboard-from-the-guest"] {
+        assert!(!log.contains(text), "clipboard text in the log");
+    }
     assert!(
         log.contains("rrd request"),
         "performance tracing not captured"

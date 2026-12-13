@@ -80,6 +80,8 @@ pub mod dr_run;
 pub mod format;
 pub mod ha;
 pub mod ha_run;
+pub mod host_updates;
+pub mod host_updates_run;
 pub mod memory;
 pub mod migrate;
 pub mod migrate_run;
@@ -131,7 +133,7 @@ pub use model::{
 };
 pub use operations::{
     Operation, OperationFailure, OperationKind, OperationObject, OperationStatus, OperationStep,
-    Precheck, PrecheckResult,
+    Precheck, PrecheckResult, UpdateStep, UpdatesKind,
 };
 pub use performance::{PerfData, PerfHandle, PerfLink, PerfStatus, PerfTarget};
 pub use rbac::{RbacCheck, SessionRbac};
