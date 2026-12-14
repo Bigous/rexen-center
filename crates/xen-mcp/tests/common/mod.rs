@@ -96,9 +96,19 @@ pub fn config(text: &str) -> McpConfig {
 
 impl Client {
     pub async fn start(store: Arc<Store>, config: McpConfig, name: &str) -> Self {
+        Self::start_with(store, config, name, None).await
+    }
+
+    /// [`Client::start`], with the folder where the window answers.
+    pub async fn start_with(
+        store: Arc<Store>,
+        config: McpConfig,
+        name: &str,
+        approvals: Option<xen_mcp::approval::Approvals>,
+    ) -> Self {
         let audit_dir = scratch(name).join("logs");
         let audit = AuditLog::in_dir(&audit_dir).unwrap();
-        let server = McpServer::start(options(store), config, audit).await;
+        let server = McpServer::start_with(options(store), config, audit, approvals).await;
         let (client_end, server_end) = tokio::io::duplex(1 << 22);
         let (server_read, server_write) = tokio::io::split(server_end);
         tokio::spawn(xen_mcp::protocol::serve(
@@ -178,6 +188,42 @@ impl Client {
             let parsed: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(result["structuredContent"], parsed, "{tool}");
             (false, parsed)
+        }
+    }
+
+    /// Calls a tool, answering what the server asks the client meanwhile
+    /// (`elicitation/create`) with `answer`; returns the outcome and the
+    /// requests the server made.
+    pub async fn call_answering(
+        &mut self,
+        tool: &str,
+        arguments: Value,
+        answer: Value,
+    ) -> (bool, Value, Vec<Value>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}).to_string();
+        self.send_line(&line).await;
+        let mut asked = Vec::new();
+        loop {
+            let message = self.read_message().await;
+            if message.get("method").is_some() {
+                let reply =
+                    json!({"jsonrpc": "2.0", "id": message["id"], "result": answer}).to_string();
+                asked.push(message);
+                self.send_line(&reply).await;
+                continue;
+            }
+            assert_eq!(message["id"], id, "{message}");
+            let result = &message["result"];
+            let is_error = result["isError"].as_bool().unwrap();
+            let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+            let value = if is_error {
+                Value::String(text)
+            } else {
+                serde_json::from_str(&text).unwrap()
+            };
+            return (is_error, value, asked);
         }
     }
 

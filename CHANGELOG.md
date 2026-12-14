@@ -5,6 +5,33 @@ All notable changes to ReXen Center. Versions follow the workspace version in
 
 ## Unreleased
 
+- **MCP: more write tools, dry run and plans you approve**
+  (for [#17](https://github.com/carcamano/rexen-center/issues/17)): the
+  MCP server could read everything but only start, stop and snapshot the
+  allowed VMs. Write tools now come in groups switched on by name in
+  `mcp.toml` (`groups`): `lifecycle` (plus pause and unpause),
+  `snapshots`, `config` (memory, name and description, DVD drive,
+  interfaces), `disks` (add, attach, detach, grow, move, delete),
+  `migration` (to another server of the pool, or a halted VM's disks to
+  another SR), `provisioning` (new VM from a template, copy, convert to
+  template, delete), `organization` (tags, folder, custom fields) and
+  `alerts` (dismiss). The tools that destroy a VM or a disk exist only
+  with `destructive = true`. VMs can also be allowed by tag
+  (`allow_tags`), every SR, network or host used as a target must be
+  listed (`allow_targets`), and each tool runs the request the window
+  runs, so its checks, rollbacks and history entry are the window's.
+  Every write tool takes `dry_run: true` and says what it would do
+  without doing it. `plan_propose` checks several steps as one plan and
+  `plan_execute` runs it once approved, stopping at the first failure; a
+  plan expires, and is void when a VM it touches changed. `approval`
+  chooses who agrees: `confirm: true` as before, a question in the MCP
+  client (elicitation), or a dialog in the running window that lists the
+  steps, bound to a hash of what it showed. New read tools for planning:
+  `list_templates`, `list_isos`, `list_tasks`, `get_vm_metrics_summary`.
+  A configuration written before this lists the same tools and behaves as
+  it did. Not in this change: the HTTP transport, and a tool to change
+  vCPUs (the window has no such operation to reuse).
+
 ## 0.5.0 — 2026-12-13
 
 Server updates with a rolling pool update, and a VM console that keeps up

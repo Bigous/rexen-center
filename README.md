@@ -63,7 +63,9 @@
 - 🩹 **Server updates**: what each XCP-ng server has pending, and a rolling pool
   update that restarts one server at a time while the VMs keep running.
 - 🤖 **MCP server** (`rexencenter --mcp`): let an AI assistant read your pools and,
-  only for the VMs you allow, start, stop and snapshot them.
+  only for the VMs you allow, operate them: lifecycle, snapshots, memory, disks,
+  interfaces, migration, new VMs. It can say what it would do first (dry run) and
+  put several changes in one plan that you approve in the window.
 - 🎨 Light and dark themes, native file dialogs, a single binary per platform.
 
 <table>
@@ -953,7 +955,12 @@ asks for full colour.
 server instead of the window, so an MCP client (Claude Code, Claude
 Desktop, any other) can read the saved servers' pools, hosts, VMs, storage,
 networks, alerts and performance data and, only when the configuration
-allows it, start, stop and snapshot the VMs it names. It speaks JSON-RPC
+allows it, change the VMs it names: lifecycle, snapshots, configuration,
+disks, migration, provisioning, tags and folders, in groups you switch on
+by name. Every write tool can say what it would do without doing it
+(`dry_run`), several changes go in one plan, and you choose who agrees to a
+change: the assistant passing `confirm: true`, a question in the MCP
+client, or a dialog in the running window. It speaks JSON-RPC
 over standard input and output (protocol revisions 2024-11-05 to
 2025-11-25); logs go to stderr and `logs/rexen-center-mcp.*.log`, never to
 stdout.
@@ -1029,17 +1036,38 @@ servers = ["192.0.2.10"]
 [writes]
 # The write tools exist only when this is true.
 enabled = false
+# The groups of write tools that exist. Without this line: `lifecycle` and
+# `snapshots`, with the tools they had before groups (and no plan tools).
+groups = ["lifecycle", "snapshots", "config", "disks", "migration",
+          "provisioning", "organization", "alerts"]
+# The tools that destroy a VM or a disk exist only when this is true.
+destructive = false
+# Who agrees to a change: "confirm", "client" or "window" (see Approval).
+approval = "confirm"
+# How long a proposed plan can still be run.
+plan_expiry_minutes = 15
 
 # Per server, the only VMs the write tools may touch: UUIDs, or names that
 # exactly one VM has. A server without an entry allows no write.
 [writes.allow]
 "192.0.2.10" = ["test-vm-01", "0b0b0b0b-0000-4000-8000-000000000003"]
+
+# Also every VM carrying one of these tags.
+[writes.allow_tags]
+"192.0.2.10" = ["mcp-managed"]
+
+# The SRs, networks and hosts a tool may use as a target (UUIDs, or names
+# that exactly one has). Without an entry, no tool that names one works.
+[writes.allow_targets]
+"192.0.2.10" = { srs = ["nfs-lab"], networks = ["lab-net"], hosts = ["host-2"] }
 ```
 
-An unknown key (a misspelt `enable = true`) stops the start with an error
-instead of leaving the server in another mode than intended. Optional
-timings: `connect_wait_seconds` (30), `operation_timeout_seconds` (600),
-`performance_wait_seconds` (60).
+An unknown key (a misspelt `enable = true`), group or approval mode stops
+the start with an error instead of leaving the server in another mode than
+intended. A file written before groups existed behaves exactly as it did:
+`enabled = true` alone lists the same eight tools. Optional timings:
+`connect_wait_seconds` (30), `operation_timeout_seconds` (600),
+`performance_wait_seconds` (60), `approval_wait_seconds` (300).
 
 #### Tools
 
@@ -1052,7 +1080,7 @@ connection keeps through `event.from`, so they make no call to the server;
 
 | Tool | What it returns or does |
 |---|---|
-| `list_servers` | The configured servers: status (or why one cannot connect), pool, API version, the write switch and allow-list |
+| `list_servers` | The configured servers: status (or why one cannot connect), pool, API version, the write switch, groups, approval mode, allow-lists and targets |
 | `get_pool` | Pool: coordinator, hosts, VM counts, default SR, HA |
 | `list_hosts`, `get_host` | Hosts: address, enabled, live, maintenance mode, memory, CPUs, versions, NICs, storage, running VMs |
 | `list_vms`, `get_vm` | VMs (filters: name, power state, host, tag; templates, snapshots and control domains on request): power state, host, vCPUs, memory, OS, IP addresses, disks, interfaces, snapshots, allowed operations |
@@ -1060,20 +1088,109 @@ connection keeps through `event.from`, so they make no call to the server;
 | `list_networks`, `get_network` | Networks: bridge, MTU, VLAN, NICs, VM interfaces |
 | `list_alerts` | Alerts newest first (filters: priority, object) |
 | `get_performance` | A host's or VM's recent data per data source (interval 5s, 1m, 1h or 1d; CPU in percent, memory in bytes, throughput in bytes per second) |
-| `vm_start`, `vm_shutdown` (`force` for a forced shutdown), `vm_reboot` (`force`), `vm_suspend`, `vm_resume` | VM lifecycle (**write**) |
-| `vm_snapshot` (`name`, `description`, `memory`), `vm_snapshot_revert`, `vm_snapshot_delete` | Snapshots (**write**) |
+| `get_vm_metrics_summary` | The average, minimum, maximum and latest of each of a VM's figures over a recent window, so a plan needs no raw series |
+| `list_templates`, `list_isos` | What a VM can be made from (vCPUs, memory, disks, whether an SR is needed), and the ISO libraries' images |
+| `list_tasks` | The operations running on the server now, by any client |
 
-Write tools are listed only when `[writes] enabled = true`, and each call
-must pass `confirm: true`. Before anything reaches the server a write is
-refused, with the reason, when: writes are disabled; there is no
-confirmation; the VM (for a snapshot, the VM it belongs to) is not in the
-server's allow-list; the window would not offer the operation now (power
-state, `allowed_operations`, a host to run on, an operation of this client
-already running on it); the pool's HA protects a VM to start or resume (the
-window checks the HA plan first); or the user's roles do not allow it (no
-role elevation here). Otherwise the operation runs exactly as from the
-window, and the tool waits for its end. Nothing that changes a host, pool,
-SR or network is a tool.
+The write tools, by group (a tool is listed only when its group is on):
+
+| Group | Tools |
+|---|---|
+| `lifecycle` | `vm_start`, `vm_shutdown` (`force` for a forced shutdown), `vm_reboot` (`force`), `vm_suspend`, `vm_resume`, `vm_pause`, `vm_unpause` |
+| `snapshots` | `vm_snapshot` (`name`, `description`, `memory`), `vm_snapshot_revert`, `vm_snapshot_delete` |
+| `config` | `vm_set_memory` (a fixed amount or a range; a change that restarts the VM needs `allow_reboot: true`), `vm_set_name_description`, `vm_cd_insert`, `vm_cd_eject`, `vm_vif_add`, `vm_vif_remove` |
+| `disks` | `vm_disk_add`, `vm_disk_attach`, `vm_disk_detach`, `vm_disk_resize` (grow only), `vm_disk_move`, `vm_disk_delete` (destructive; the VM must be halted, which is stricter than the window) |
+| `migration` | `vm_migrate` (a running VM to another server of its pool), `vm_move_storage` (every disk of a halted VM to another SR) |
+| `provisioning` | `vm_create_from_template`, `vm_clone` (a fast clone, or with `sr` a full copy), `vm_convert_to_template`, `vm_delete` (destructive; `delete_disks`, `delete_snapshots`) |
+| `organization` | `set_tags` (`add`, `remove`), `set_folder`, `set_custom_field` |
+| `alerts` | `alert_dismiss` |
+| (with `groups`) | `plan_propose`, `plan_execute`, `plan_list`, `plan_cancel` |
+
+Before anything reaches the server a write is refused, with the reason,
+when: writes are disabled, the tool's group is off, or it is destructive
+and `destructive` is not true; nobody agreed (see Approval); the VM (for a
+snapshot, the VM it belongs to) is not allowed, by `allow`, by a tag of
+`allow_tags`, or as a VM this session made; an SR, network or host it
+uses as a target is not in `allow_targets`; the window would not offer the
+operation now (power state, `allowed_operations`, a host to run on, room on
+the SR, an operation of this client already running on it); the pool's HA
+protects a VM to start or resume (the window checks the HA plan first); or
+the user's roles do not allow it (no role elevation here). Otherwise the
+operation runs exactly as from the window (the same request, so the same
+checks, rollbacks and history entry), and the tool waits for its end.
+
+- **Dry run.** Every write tool takes `dry_run: true`: it makes every
+  check and answers with what it would do (in words, the objects with
+  their UUIDs, the XAPI calls, what would be made and destroyed), or with
+  the refusal, and touches nothing. A dry run needs no agreement.
+- **New VMs.** A VM made by `vm_create_from_template` or `vm_clone` may be
+  changed by the same session, and is given the server's first
+  `allow_tags` tag so that it stays allowed afterwards (without one, the
+  tool says that it is allowed for the session only).
+- **Tags that allow.** A tag listed in `allow_tags` cannot be added or
+  removed with `set_tags`: an assistant cannot allow itself another VM.
+- **Disks of other VMs.** `vm_disk_attach` takes a free disk on an allowed
+  SR, or a disk of another allowed VM; the disk of a VM that no list names
+  is not attached, even while that VM is halted.
+- **Organization and alerts** work on any VM, host, SR, network or the
+  pool, on servers that have an `allow` or `allow_tags` entry.
+- Nothing that changes a host, pool, SR, network, HA, AD, vApp, schedule
+  or DR setting is a tool. Changing vCPUs is not one either: the window has
+  no such operation to reuse.
+
+#### Plans
+
+`plan_propose` takes a title, a rationale and up to 20 ordered steps, each
+a write tool and its arguments. Every step is checked at once, as a dry
+run, and gets a verdict: `ok`, `refused`, or `depends` when the only
+objection is the VM's present state and an earlier step of the plan
+changes that VM (a start after a shutdown), in which case that check is
+made when the step's turn comes. A plan with a refused step cannot be run.
+
+`plan_execute` runs an approved plan in order. Each step goes through all
+the checks again when its turn comes; the plan stops at the first step
+that fails, the steps before it stay done, and the answer has each step's
+result. A plan runs once, expires after `plan_expiry_minutes`, and is void
+when a VM it touches has disappeared or changed power state since it was
+proposed. `plan_list` shows the session's plans; `plan_cancel` drops one.
+
+#### Approval
+
+`[writes] approval` says who agrees to a change:
+
+| Mode | A single write call | A plan |
+|---|---|---|
+| `"confirm"` (default) | passes `confirm: true` | `plan_execute` passes `confirm: true` |
+| `"client"` | the MCP client asks you (MCP elicitation, protocol 2025-06-18 on) | the same, showing every step |
+| `"window"` | the running ReXen Center window asks you | the same, showing every step |
+
+With `"client"` or `"window"`, `confirm: true` alone is not enough: every
+write is shown to you first, a single call as a plan of one step. A client
+that cannot ask (no elicitation capability) is told so, and nothing runs;
+with no window running, `"window"` refuses with that reason.
+
+For the window, the `--mcp` process and the window are two programs of the
+same user, and exchange the request and your answer through
+`mcp-approvals/` in the configuration folder, which only you can open. The
+folder is made by an MCP server started with `approval = "window"`; a
+window writes nothing there for anyone else. The dialog names the client
+that asks (its `clientInfo`), the plan's title and rationale, and each
+step in words with what it makes and destroys and the exact tool and
+arguments. Your answer is bound to a hash of what the dialog showed: a
+request changed on the way cannot be approved, and an answer that is not
+for the plan the server holds runs nothing. You are asked every time.
+
+A worked example, with `approval = "window"`:
+
+1. You ask the assistant to give `db-01` more memory.
+2. It calls `get_vm_metrics_summary` and `get_vm`, then `plan_propose`
+   with "snapshot `before-memory`, set the memory to 12 GiB (with
+   `allow_reboot`), reboot". The answer has `ok` for each step.
+3. It calls `plan_execute`. The window shows **Approve an Assistant's
+   Changes** with the three steps; nothing has run.
+4. You click Approve. The steps run in order as entries of the Events
+   view, and the assistant gets each step's result. Reject instead, and
+   it is told that you rejected it.
 
 #### Resources
 
@@ -1091,19 +1208,24 @@ Every tool call and resource read appends one JSON line to
 `logs/mcp-audit.jsonl`: the time (UTC), the tool, its arguments (any
 argument whose name looks like a secret, such as `password`, `token` or
 `session`, is replaced by `[redacted]`), the server and object it resolved
-to, the outcome (`ok`, `refused` or `error`), the refusal or error text or
-the operation's end, and the duration.
+to, the outcome (`ok`, `dry_run`, `refused` or `error`), the refusal or error
+text or the operation's end, and the duration. A plan adds its proposal
+(with every step), a `plan_approval` line for each approval or rejection
+(with the plan's content, its hash and who was asked) and a line for each
+step it ran.
 
 #### Not supported yet
 
 There is no HTTP transport. It would be a second front end on the same
 server object (`xen_mcp::McpServer`): a local `hyper` listener taking the
 "Streamable HTTP" `POST` bodies to the same request handler, with a bearer
-token and the `Origin` check the specification asks for. The other
-operations (disks, storage, networking, pools, HA, migration and
-copy, vApps, scheduled snapshots, disaster recovery, folders and tags,
-devices, memory settings, performance alerts, dismissing alerts) are not
-tools yet; each could follow the write tools' pattern.
+token and the `Origin` check the specification asks for. Operations on
+hosts, pools, storage repositories, networks, HA, AD, vApps, scheduled
+snapshots and disaster recovery, a VM's vCPUs, GPUs, USB devices and
+vTPMs, migration to another pool, and performance alert settings are not
+tools. A plan's steps are checked against the present state, so a plan
+cannot use an object an earlier step makes (start a VM the plan
+creates): that takes two plans.
 
 </details>
 
@@ -1525,7 +1647,21 @@ end to end:
   the server; an allowed VM started, rebooted, suspended, resumed, shut
   down and snapshotted (taken, reverted, deleted); the audit log's line for
   every call; and no password or session reference in any response, the
-  audit log or the trace log. `crates/xenadmin/tests/mcp_stdio.rs` runs
+  audit log or the trace log. For the groups: a tool listed only with its
+  group and the destructive ones only with their switch; every new tool
+  refused without confirmation, for a VM no list names, for an SR, network
+  or host that is not an allowed target, when the window would not offer
+  it and for a read-only user, with no call reaching the server; every
+  new tool run against the mock with the server's state checked
+  afterwards; `dry_run` making no call; tags that allow a VM and cannot be
+  handed out. For plans: verdicts, the order of execution, a refused
+  step, a VM changed behind the plan, the stop at the first failure,
+  expiry; approval by `confirm`, by the client (accepted, declined, a
+  client that cannot ask) and by the window (approved, rejected, no
+  window, a request rewritten on the way), and the audit lines of each.
+  `app/tests/mcp_approval.rs` runs the real MCP server and the window
+  together: a plan approved and a call rejected in the dialog, and a
+  changed request that cannot be approved. `crates/xenadmin/tests/mcp_stdio.rs` runs
   `rexencenter --mcp` itself over real stdin and stdout and checks that the
   configuration folder is only read;
 - the move from the former name (`crates/xen-core/src/migration.rs`, and

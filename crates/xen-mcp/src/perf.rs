@@ -12,7 +12,7 @@ use xen_rrd::Interval;
 
 use crate::server::{Args, Call, McpServer, ToolError, ToolResult, resolve};
 
-fn interval(text: Option<&str>) -> Result<Interval, ToolError> {
+pub(crate) fn interval(text: Option<&str>) -> Result<Interval, ToolError> {
     match text.unwrap_or("1m") {
         "5s" => Ok(Interval::FiveSeconds),
         "1m" => Ok(Interval::OneMinute),

@@ -4,9 +4,11 @@
 //!
 //! Each line has the time (UTC, RFC 3339), the tool, its arguments with
 //! anything that looks like a secret replaced by `"[redacted]"`, the server
-//! and target it resolved to, the outcome (`ok`, `refused` or `error`), a
-//! detail (the refusal or error text, or the operation's status) and the
-//! duration. Passwords, session references and the keyring never reach it:
+//! and target it resolved to, the outcome (`ok`, `dry_run`, `refused` or
+//! `error`), a detail (the refusal or error text, or the operation's
+//! status) and the duration. A plan adds lines of its own: its proposal,
+//! its approval or rejection (tool `plan_approval`, with the plan's
+//! content) and one line per step it ran. Passwords, session references and the keyring never reach it:
 //! the server does not hold them, and argument keys naming a secret are
 //! redacted before anything is written.
 
@@ -24,9 +26,11 @@ pub const AUDIT_FILE: &str = "mcp-audit.jsonl";
 
 /// What became of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Ok,
+    /// Every check passed and nothing was touched (`dry_run: true`).
+    DryRun,
     /// Refused by a rule (writes disabled, no confirmation, outside the
     /// allow-list, not offered now, not authorized) before any call.
     Refused,

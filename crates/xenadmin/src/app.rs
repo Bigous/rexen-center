@@ -280,6 +280,8 @@ pub struct XenAdminApp {
     update: crate::update_ui::UpdateUi,
     /// Server updates: the Install Updates wizard and the Discard question.
     host_updates: crate::host_updates_ui::HostUpdatesUi,
+    /// The approval of an assistant's changes (the MCP server asks).
+    mcp: crate::mcp_ui::McpApprovalUi,
 }
 
 /// The views of the notifications area (the original's Alerts and Events).
@@ -347,6 +349,7 @@ impl XenAdminApp {
             native_menu_selection: None,
             unified_title_bar: None,
             update: crate::update_ui::UpdateUi::default(),
+            mcp: crate::mcp_ui::McpApprovalUi::default(),
         };
         if !restoring {
             app.open_connect_dialog(&state, None);
@@ -364,6 +367,13 @@ impl XenAdminApp {
     /// none unless they add it).
     pub fn with_updates(mut self, update: crate::update_ui::UpdateUi) -> Self {
         self.update = update;
+        self
+    }
+
+    /// Answers the MCP server's approval requests (`main`; the tests'
+    /// windows answer none unless they add it).
+    pub fn with_mcp_approvals(mut self, mcp: crate::mcp_ui::McpApprovalUi) -> Self {
+        self.mcp = mcp;
         self
     }
 
@@ -2790,6 +2800,8 @@ impl eframe::App for XenAdminApp {
         self.about.show(&ctx);
         self.update.window(&ctx);
         self.errors.append(&mut self.update.errors);
+        self.mcp.window(&ctx);
+        self.errors.append(&mut self.mcp.errors);
         self.alerts
             .window(&ctx, &state, &mut self.ops, &self.backend);
         perfmon_ui::window(
@@ -2938,6 +2950,7 @@ impl eframe::App for XenAdminApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Consoles close with their handles.
         self.consoles = Consoles::new();
+        self.mcp.close();
         for prompt in self.cert_prompts.drain(..) {
             prompt.reject();
         }
@@ -3129,6 +3142,9 @@ mod tests {
     // Server updates: the Updates view and the Install Updates wizard
     // (`app/tests/host_updates.rs`).
     mod host_updates;
+    // The approval of an MCP plan in the window, with the MCP server and
+    // the mock (`app/tests/mcp_approval.rs`).
+    mod mcp_approval;
     // The README screenshots, from the mock (`app/tests/screenshots.rs`;
     // feature `readme-screenshots`).
     #[cfg(feature = "readme-screenshots")]

@@ -7,13 +7,20 @@
 //! `resources/list`, `resources/templates/list`, `resources/read`;
 //! notifications are accepted and ignored. Batches (allowed by the
 //! 2025-03-26 revision only) are refused.
+//!
+//! The server sends one kind of request of its own, `elicitation/create`
+//! (2025-06-18 on), to ask the person to approve a change when the
+//! configuration says `approval = "client"`, and only to a client that
+//! declared the capability ([`Peer`]).
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use xen_core::branding;
 
 use crate::server::{Args, Call, McpServer, ToolError};
@@ -31,13 +38,22 @@ const RESOURCE_NOT_FOUND: i64 = -32002;
 const INTERNAL_ERROR: i64 = -32603;
 
 /// What the server tells the client about itself (MCP `instructions`).
-fn instructions() -> String {
+fn instructions(approval: crate::config::Approval) -> String {
     format!(
         "Manages XCP-ng / XenServer pools through the {} console's saved servers. \
 Read tools answer from a live cache and change nothing. Objects are named by UUID or exact name. \
-Write tools (VM start, shutdown, reboot, suspend, resume and snapshots) exist only when enabled in mcp.toml, \
-touch only the VMs in the server's allow-list, and need confirm: true after the user agreed.",
-        branding::PRODUCT_NAME
+Write tools exist only when enabled in mcp.toml, in the groups it lists, touch only the VMs its rules allow \
+(and only the SRs, networks and hosts it allows as targets), and run only once the user agreed: {}. \
+Any write tool says what it would do, and changes nothing, with dry_run: true. \
+Several changes go in one plan (plan_propose, then plan_execute), which the user approves as a whole.",
+        branding::PRODUCT_NAME,
+        match approval {
+            crate::config::Approval::Confirm => "pass confirm: true after asking",
+            crate::config::Approval::Client =>
+                "this client is asked to show the change for approval",
+            crate::config::Approval::Window =>
+                "the change is shown for approval in the ReXen Center window",
+        }
     )
 }
 
@@ -56,10 +72,150 @@ impl RpcError {
     }
 }
 
-/// The session's negotiated revision.
-#[derive(Debug, Default)]
+/// The MCP client at the other end: what it said about itself, and the
+/// requests the server sends it.
+#[derive(Debug)]
+pub struct Peer {
+    tx: mpsc::UnboundedSender<String>,
+    waiting: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
+    next: AtomicU64,
+    /// `clientInfo.name` (and version) of `initialize`.
+    name: Mutex<String>,
+    /// The client declared the elicitation capability, in form mode:
+    /// `Some(true)` when it names its modes (2025-11-25 on).
+    elicitation: Mutex<Option<bool>>,
+}
+
+impl Peer {
+    fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            tx,
+            waiting: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            name: Mutex::new("an MCP client".to_owned()),
+            elicitation: Mutex::new(None),
+        }
+    }
+
+    /// The client's name, for the person who approves what it asks.
+    pub fn name(&self) -> String {
+        self.name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether the client can ask the person a question for the server.
+    pub fn can_elicit(&self) -> bool {
+        self.elicitation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Whether the client names elicitation modes (so a request says
+    /// `mode: "form"`; a 2025-06-18 client knows no such field).
+    pub fn names_modes(&self) -> bool {
+        *self
+            .elicitation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            == Some(true)
+    }
+
+    fn learn(&self, params: &Map<String, Value>) {
+        if let Some(info) = params.get("clientInfo") {
+            let name = info.get("name").and_then(Value::as_str).unwrap_or_default();
+            let version = info
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            // Shown to the person, so nothing but plain text of a
+            // reasonable length.
+            let text: String = format!("{name} {version}")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect();
+            if !text.trim().is_empty() {
+                *self.name.lock().unwrap_or_else(PoisonError::into_inner) = text.trim().to_owned();
+            }
+        }
+        // `{}` means form mode (2025-06-18, and 2025-11-25 for
+        // compatibility); with sub-capabilities, `form` must be one.
+        let elicitation = params
+            .get("capabilities")
+            .and_then(|c| c.get("elicitation"))
+            .and_then(Value::as_object)
+            .filter(|e| e.is_empty() || e.contains_key("form"))
+            .map(|e| e.contains_key("form"));
+        *self
+            .elicitation
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = elicitation;
+    }
+
+    /// Sends the client a request and waits for its result.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> Result<Value, String> {
+        let id = format!("server-{}", self.next.fetch_add(1, Ordering::Relaxed));
+        let (tx, rx) = oneshot::channel();
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), tx);
+        let line =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        if self.tx.send(line).is_err() {
+            return Err("the client is gone".into());
+        }
+        let answer = tokio::time::timeout(wait, rx).await;
+        self.waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        match answer {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("the client is gone".into()),
+            Err(_) => Err(format!("no answer in {} s", wait.as_secs())),
+        }
+    }
+
+    /// A response of the client to a request of ours.
+    fn answered(&self, message: &Map<String, Value>) {
+        let Some(id) = message.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(tx) = self
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id)
+        else {
+            return;
+        };
+        let outcome = match (message.get("result"), message.get("error")) {
+            (Some(result), _) => Ok(result.clone()),
+            (None, Some(error)) => Err(error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("the client answered with an error")
+                .to_owned()),
+            (None, None) => Err("the client's answer has no result".to_owned()),
+        };
+        let _ = tx.send(outcome);
+    }
+}
+
+/// The session: its negotiated revision and its client.
+#[derive(Debug)]
 struct Session {
     version: Mutex<Option<String>>,
+    peer: Arc<Peer>,
 }
 
 impl Session {
@@ -90,7 +246,10 @@ where
         }
         Ok::<(), std::io::Error>(())
     });
-    let session = Arc::new(Session::default());
+    let session = Arc::new(Session {
+        version: Mutex::new(None),
+        peer: Arc::new(Peer::new(tx.clone())),
+    });
     let mut lines = BufReader::new(reader).lines();
     let mut tasks = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
@@ -118,7 +277,8 @@ where
             continue;
         };
         let Some(method) = obj.get("method").and_then(Value::as_str).map(str::to_owned) else {
-            // A response to a request of ours: we send none.
+            // A response to a request of ours.
+            session.peer.answered(obj);
             continue;
         };
         let Some(id) = obj.get("id").cloned() else {
@@ -137,6 +297,9 @@ where
         while tasks.try_join_next().is_some() {}
     }
     while tasks.join_next().await.is_some() {}
+    // The session's client holds a sender too: the writer ends once every
+    // sender is gone.
+    drop(session);
     drop(tx);
     writer_task.await.map_err(std::io::Error::other)?
 }
@@ -168,6 +331,7 @@ async fn handle(
                 .version
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
+            session.peer.learn(params_obj);
             tracing::info!(protocol = version, client = ?params_obj.get("clientInfo").and_then(|c| c.get("name")), "mcp session");
             Ok(json!({
                 "protocolVersion": version,
@@ -181,11 +345,11 @@ async fn handle(
                     "description": branding::SUBTITLE,
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": instructions(),
+                "instructions": instructions(server.config.writes.approval),
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": crate::tools::definitions(server.writes_enabled())})),
+        "tools/list" => Ok(json!({"tools": crate::tools::definitions(&server.config.writes)})),
         "tools/call" => {
             let name = params_obj
                 .get("name")
@@ -243,11 +407,17 @@ async fn call_tool(
     arguments: &Value,
 ) -> Result<Value, RpcError> {
     let started = Instant::now();
-    let mut call = Call::default();
+    let mut call = Call {
+        peer: Some(session.peer.clone()),
+        ..Call::default()
+    };
     let args = Args(arguments.as_object().expect("arguments are an object"));
     let result = match crate::tools::call_read(server, &mut call, name, &args).await {
         Some(r) => Some(r),
-        None => crate::writes::call_write(server, &mut call, name, &args).await,
+        None => match crate::writes::call_write(server, &mut call, name, &args).await {
+            Some(r) => Some(r),
+            None => crate::plans::call(server, &mut call, name, &args).await,
+        },
     };
     let Some(result) = result else {
         let unknown: Result<Value, ToolError> =

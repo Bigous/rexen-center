@@ -49,6 +49,8 @@ mod locale;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mcp_strings;
+mod mcp_ui;
 mod menu_bar;
 mod message_names;
 mod migrate_ui;
@@ -131,6 +133,11 @@ fn main() -> eframe::Result<()> {
         .as_ref()
         .map(|p| xen_update::state::state_file(&p.dir));
 
+    // Where an MCP server (`--mcp`) leaves the requests this window
+    // answers.
+    let approvals = paths
+        .as_ref()
+        .map(|p| xen_mcp::approval::Approvals::in_config_dir(&p.dir));
     let store = match paths {
         Some(paths) => {
             tracing::info!(dir = %paths.dir.display(), location = ?paths.location, "configuration");
@@ -203,9 +210,15 @@ fn main() -> eframe::Result<()> {
                 handle.clone(),
                 move || repaint.request_repaint(),
             );
-            let app = app::XenAdminApp::new(backend)
+            let mut app = app::XenAdminApp::new(backend)
                 .with_window_frame(window_frame)
                 .with_updates(update_ui::UpdateUi::new(updater, updates.1));
+            if let Some(approvals) = approvals {
+                app = app.with_mcp_approvals(mcp_ui::McpApprovalUi::new(
+                    approvals,
+                    Some(cc.egui_ctx.clone()),
+                ));
+            }
             Ok(Box::new(macos_app(app, cc, unified_title_bar)))
         }),
     );
@@ -363,6 +376,8 @@ fn run_mcp(
     let secrets: Arc<dyn SecretStore> = Arc::new(xen_mcp::ReadOnlySecrets(
         KeyringSecretStore::new(keyring_service()),
     ));
+    // Where the running window answers approval requests.
+    let approvals = xen_mcp::approval::Approvals::in_config_dir(&paths.dir);
     let store = Arc::new(Store::open_read_only(paths, secrets));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -381,6 +396,7 @@ fn run_mcp(
         branding::originator(),
         config,
         audit,
+        Some(approvals),
         shutdown_signal(),
     );
     let code = match runtime.block_on(run) {

@@ -12,6 +12,7 @@ use xen_core::ConnectionView;
 use xen_core::alerts;
 use xen_core::objects::{self, VmKind};
 
+use crate::config::WriteConfig;
 use crate::server::{Args, Call, McpServer, ToolError, ToolResult, resolve};
 use crate::views;
 
@@ -67,9 +68,14 @@ pub const READ_TOOLS: &[&str] = &[
     "get_network",
     "list_alerts",
     "get_performance",
+    "list_templates",
+    "list_isos",
+    "list_tasks",
+    "get_vm_metrics_summary",
 ];
 
-/// Names of the write tools.
+/// Names of the write tools a configuration without `groups` has (the
+/// ones from before groups; [`crate::writes::SPECS`] has them all).
 pub const WRITE_TOOLS: &[&str] = &[
     "vm_start",
     "vm_shutdown",
@@ -81,8 +87,9 @@ pub const WRITE_TOOLS: &[&str] = &[
     "vm_snapshot_delete",
 ];
 
-/// The tool list: the read tools, and the write tools when writes are on.
-pub fn definitions(writes: bool) -> Vec<Value> {
+/// The tool list: the read tools, then the write tools and the plan tools
+/// the configuration has.
+pub fn definitions(config: &WriteConfig) -> Vec<Value> {
     let name_filter =
         json!({"type": "string", "description": "Only names containing this text (any case)."});
     let mut out = vec![
@@ -205,8 +212,10 @@ pub fn definitions(writes: bool) -> Vec<Value> {
             false,
         ),
     ];
-    if writes {
-        out.extend(crate::writes::definitions());
+    out.extend(crate::reads::definitions());
+    out.extend(crate::writes::definitions(config));
+    if config.plans() {
+        out.extend(crate::plans::definitions(config));
     }
     out
 }
@@ -231,6 +240,9 @@ pub async fn call_read(
         "get_network" => get_one(server, call, args, "network").await,
         "list_alerts" => list_alerts(server, call, args).await,
         "get_performance" => crate::perf::get_performance(server, call, args).await,
+        "list_templates" | "list_isos" | "list_tasks" | "get_vm_metrics_summary" => {
+            crate::reads::call(server, call, name, args).await
+        }
         _ => return None,
     })
 }
@@ -256,7 +268,7 @@ fn list_servers(server: &McpServer, args: &Args<'_>) -> ToolResult {
 
 /// The connections a list tool reads: the one named, or every configured
 /// server (each must be connected).
-async fn connections(
+pub(crate) async fn connections(
     server: &McpServer,
     call: &mut Call,
     args: &Args<'_>,
@@ -277,12 +289,12 @@ async fn connections(
     }
 }
 
-fn contains(haystack: &str, needle: Option<&str>) -> bool {
+pub(crate) fn contains(haystack: &str, needle: Option<&str>) -> bool {
     needle.is_none_or(|n| haystack.to_lowercase().contains(&n.to_lowercase()))
 }
 
 /// Tags each item with its server when several are listed.
-fn tagged(items: Vec<Value>, conn: &ConnectionView, several: bool) -> Vec<Value> {
+pub(crate) fn tagged(items: Vec<Value>, conn: &ConnectionView, several: bool) -> Vec<Value> {
     if !several {
         return items;
     }

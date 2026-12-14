@@ -9,11 +9,32 @@
 //! [writes]
 //! # Write tools are off unless this is true.
 //! enabled = false
+//! # The groups of write tools that exist. Absent: `lifecycle` and
+//! # `snapshots` as they were before groups (and no plan tools).
+//! groups = ["lifecycle", "snapshots", "config", "disks", "migration",
+//!           "provisioning", "organization", "alerts"]
+//! # Tools that destroy a VM or a disk exist only when this is true.
+//! destructive = false
+//! # Who agrees to a change: "confirm" (the call says `confirm: true`),
+//! # "client" (the MCP client asks the person) or "window" (the running
+//! # window asks).
+//! approval = "confirm"
+//! # How long a proposed plan can still be run.
+//! plan_expiry_minutes = 15
 //!
 //! # Per server, the only VMs the write tools may touch: UUIDs or exact
 //! # names. A server without an entry allows no writes.
 //! [writes.allow]
 //! "10.0.0.1" = ["test-vm-01", "0b0b0b0b-0000-4000-8000-000000000003"]
+//!
+//! # Also every VM carrying one of these tags.
+//! [writes.allow_tags]
+//! "10.0.0.1" = ["mcp-managed"]
+//!
+//! # The SRs, networks and hosts a tool may use as a target (UUIDs or
+//! # exact names).
+//! [writes.allow_targets]
+//! "10.0.0.1" = { srs = ["nfs-lab"], networks = ["lab-net"], hosts = ["host-2"] }
 //! ```
 //!
 //! A missing file means the defaults: every saved server, read only. An
@@ -42,6 +63,9 @@ pub struct McpConfig {
     pub operation_timeout_seconds: u64,
     /// How long the performance tool waits for the data to load.
     pub performance_wait_seconds: u64,
+    /// How long a change waits for the person's approval (in the MCP
+    /// client or in the window).
+    pub approval_wait_seconds: u64,
 }
 
 impl Default for McpConfig {
@@ -52,17 +76,140 @@ impl Default for McpConfig {
             connect_wait_seconds: 30,
             operation_timeout_seconds: 600,
             performance_wait_seconds: 60,
+            approval_wait_seconds: 300,
         }
     }
 }
 
-/// The write switch and the allow-list.
+/// A group of write tools, switched on by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    Lifecycle,
+    Snapshots,
+    Config,
+    Disks,
+    Migration,
+    Provisioning,
+    Organization,
+    Alerts,
+}
+
+impl Group {
+    pub const ALL: [Group; 8] = [
+        Group::Lifecycle,
+        Group::Snapshots,
+        Group::Config,
+        Group::Disks,
+        Group::Migration,
+        Group::Provisioning,
+        Group::Organization,
+        Group::Alerts,
+    ];
+
+    /// The name in `mcp.toml`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Lifecycle => "lifecycle",
+            Group::Snapshots => "snapshots",
+            Group::Config => "config",
+            Group::Disks => "disks",
+            Group::Migration => "migration",
+            Group::Provisioning => "provisioning",
+            Group::Organization => "organization",
+            Group::Alerts => "alerts",
+        }
+    }
+}
+
+/// Who agrees to a change before it runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Approval {
+    /// The call says `confirm: true`.
+    #[default]
+    Confirm,
+    /// The MCP client asks the person (elicitation).
+    Client,
+    /// The running window asks the person.
+    Window,
+}
+
+impl Approval {
+    pub fn name(self) -> &'static str {
+        match self {
+            Approval::Confirm => "confirm",
+            Approval::Client => "client",
+            Approval::Window => "window",
+        }
+    }
+}
+
+/// What a tool may use as a target on one server: UUIDs or exact names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Targets {
+    pub srs: Vec<String>,
+    pub networks: Vec<String>,
+    pub hosts: Vec<String>,
+}
+
+/// The write switch, the groups and the allow-lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WriteConfig {
     pub enabled: bool,
+    /// The groups that exist; `None` is the configuration from before
+    /// groups: `lifecycle` and `snapshots` with the tools they had then.
+    pub groups: Option<Vec<Group>>,
+    /// Tools that destroy a VM or a disk exist.
+    pub destructive: bool,
+    pub approval: Approval,
+    /// How long a proposed plan can still be run.
+    pub plan_expiry_minutes: u64,
     /// Server address → VM UUIDs or names.
     pub allow: BTreeMap<String, Vec<String>>,
+    /// Server address → tags whose VMs are allowed too.
+    pub allow_tags: BTreeMap<String, Vec<String>>,
+    /// Server address → what a tool may use as a target.
+    pub allow_targets: BTreeMap<String, Targets>,
+}
+
+impl Default for WriteConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            groups: None,
+            destructive: false,
+            approval: Approval::default(),
+            plan_expiry_minutes: 15,
+            allow: BTreeMap::new(),
+            allow_tags: BTreeMap::new(),
+            allow_targets: BTreeMap::new(),
+        }
+    }
+}
+
+impl WriteConfig {
+    /// Whether `group`'s tools exist.
+    pub fn has_group(&self, group: Group) -> bool {
+        self.enabled
+            && match &self.groups {
+                Some(groups) => groups.contains(&group),
+                None => matches!(group, Group::Lifecycle | Group::Snapshots),
+            }
+    }
+
+    /// The configuration is the one from before groups: the tool list is
+    /// the one it had then.
+    pub fn legacy(&self) -> bool {
+        self.groups.is_none() && self.approval == Approval::Confirm
+    }
+
+    /// Whether the plan tools exist.
+    pub fn plans(&self) -> bool {
+        self.enabled && !self.legacy()
+    }
 }
 
 /// Why `mcp.toml` could not be used.
@@ -101,12 +248,32 @@ impl McpConfig {
     /// The allow-list entries of server `address`: the entry whose key
     /// names the same server (any address form), if any.
     pub fn allowed_for<'a>(&'a self, addresses: &[&str]) -> Option<&'a [String]> {
-        self.writes
-            .allow
-            .iter()
-            .find(|(key, _)| addresses.iter().any(|a| same_server(key, a)))
-            .map(|(_, list)| list.as_slice())
+        entry(&self.writes.allow, addresses).map(Vec::as_slice)
     }
+
+    /// The tags whose VMs are allowed on the server.
+    pub fn allowed_tags_for<'a>(&'a self, addresses: &[&str]) -> &'a [String] {
+        entry(&self.writes.allow_tags, addresses).map_or(&[], Vec::as_slice)
+    }
+
+    /// What a tool may use as a target on the server.
+    pub fn targets_for<'a>(&'a self, addresses: &[&str]) -> Option<&'a Targets> {
+        entry(&self.writes.allow_targets, addresses)
+    }
+
+    /// Whether the server has a write entry of any kind (the
+    /// organization and alert tools need one).
+    pub fn has_write_entry(&self, addresses: &[&str]) -> bool {
+        entry(&self.writes.allow, addresses).is_some()
+            || entry(&self.writes.allow_tags, addresses).is_some()
+    }
+}
+
+/// The value whose key names one of `addresses` (any address form).
+fn entry<'a, T>(map: &'a BTreeMap<String, T>, addresses: &[&str]) -> Option<&'a T> {
+    map.iter()
+        .find(|(key, _)| addresses.iter().any(|a| same_server(key, a)))
+        .map(|(_, value)| value)
 }
 
 /// Whether two addresses name the same server (`10.0.0.1`,
@@ -152,6 +319,49 @@ enabled = true
         assert!(!config.selects("10.0.0.2"));
         assert_eq!(config.allowed_for(&["10.0.0.1"]).unwrap().len(), 2);
         assert!(config.allowed_for(&["10.0.0.2"]).is_none());
+    }
+
+    #[test]
+    fn groups_approval_and_targets() {
+        let legacy = McpConfig::parse("[writes]\nenabled = true\n")
+            .unwrap()
+            .writes;
+        assert!(legacy.legacy() && !legacy.plans());
+        assert!(legacy.has_group(Group::Lifecycle) && legacy.has_group(Group::Snapshots));
+        assert!(!legacy.has_group(Group::Config));
+        let config = McpConfig::parse(
+            r#"
+[writes]
+enabled = true
+groups = ["config", "disks"]
+destructive = true
+approval = "window"
+plan_expiry_minutes = 5
+[writes.allow_tags]
+"10.0.0.1" = ["mcp-managed"]
+[writes.allow_targets]
+"10.0.0.1:443" = { srs = ["nfs-lab"], hosts = ["host-2"] }
+"#,
+        )
+        .unwrap();
+        let w = &config.writes;
+        assert!(!w.legacy() && w.plans() && w.destructive);
+        assert!(w.has_group(Group::Disks) && !w.has_group(Group::Lifecycle));
+        assert_eq!(w.approval, Approval::Window);
+        assert_eq!(w.plan_expiry_minutes, 5);
+        assert_eq!(config.allowed_tags_for(&["10.0.0.1"]), ["mcp-managed"]);
+        assert!(config.has_write_entry(&["https://10.0.0.1"]));
+        assert!(!config.has_write_entry(&["10.0.0.2"]));
+        let targets = config.targets_for(&["10.0.0.1"]).unwrap();
+        assert_eq!(targets.srs, ["nfs-lab"]);
+        assert!(targets.networks.is_empty());
+        // Off: no group exists, whatever is listed.
+        let off = McpConfig::parse("[writes]\ngroups = [\"disks\"]\n").unwrap();
+        assert!(!off.writes.has_group(Group::Disks) && !off.writes.plans());
+        // An unknown group, approval mode or target kind is an error.
+        assert!(McpConfig::parse("[writes]\ngroups = [\"disk\"]\n").is_err());
+        assert!(McpConfig::parse("[writes]\napproval = \"ask\"\n").is_err());
+        assert!(McpConfig::parse("[writes.allow_targets]\n\"a\" = { vms = [\"x\"] }\n").is_err());
     }
 
     #[test]

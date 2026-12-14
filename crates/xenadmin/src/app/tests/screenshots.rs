@@ -892,3 +892,77 @@ fn host_updates_screenshots() {
         settle(&mut h);
     }
 }
+
+/// The approval of an assistant's plan in the window (dark): what the
+/// MCP server leaves in the approvals folder with `approval = "window"`.
+///
+/// ```text
+/// REXEN_SCREENSHOTS_DIR=/some/dir cargo test -p xenadmin \
+///   --features readme-screenshots mcp_approval_screenshot -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "writes a screenshot to REXEN_SCREENSHOTS_DIR (mock server only)"]
+fn mcp_approval_screenshot() {
+    use serde_json::json;
+    use xen_mcp::approval::{Approvals, Request, StepRequest};
+
+    let dir =
+        PathBuf::from(std::env::var("REXEN_SCREENSHOTS_DIR").expect("set REXEN_SCREENSHOTS_DIR"));
+    std::fs::create_dir_all(&dir).expect("the screenshot folder");
+    let folder = std::env::temp_dir().join(format!("rexen-mcp-shot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let approvals = Approvals::in_config_dir(&folder);
+    approvals.prepare().expect("the approvals folder");
+    let runtime = runtime();
+    let server = runtime.block_on(MockServer::start(false));
+    let mut h = screenshot_harness(&runtime);
+    set_theme(&mut h, ThemeSetting::Dark);
+    connect_through_dialog(&mut h, &server.address(), xapi_mock::PASSWORD);
+    step_until(&mut h, "tree", |h| {
+        h.query_by_label("Lab Pool").is_some()
+            && first_conn(h).is_some_and(|c| c.status.is_connected())
+    });
+    let conn = first_conn(&h).unwrap().id;
+    select(&mut h, Selection::Vm(conn, Ref::<Vm>::new(DB)));
+    h.state_mut().mcp = crate::mcp_ui::McpApprovalUi::new(approvals.clone(), None);
+
+    let step = |tool: &str, arguments: serde_json::Value, summary: &str| StepRequest {
+        tool: tool.into(),
+        arguments,
+        summary: summary.into(),
+        creates: Vec::new(),
+        destroys: Vec::new(),
+        notes: Vec::new(),
+    };
+    let mut snapshot = step(
+        "vm_snapshot",
+        json!({"vm": "db-01", "name": "before-memory"}),
+        "take the snapshot 'before-memory' of VM 'db-01'",
+    );
+    snapshot.creates.push("snapshot 'before-memory'".into());
+    let memory = step(
+        "vm_set_memory",
+        json!({"vm": "db-01", "memory_bytes": 12884901888u64}),
+        "set the memory of VM 'db-01' to 12.0 GiB",
+    );
+    let start = step("vm_start", json!({"vm": "db-01"}), "start of VM 'db-01'");
+    let mut request = Request {
+        id: "plan-1-0a1b2c3d".into(),
+        hash: String::new(),
+        client: "Claude Desktop 1.4".into(),
+        title: "Give the database more memory".into(),
+        rationale: "db-01 has swapped for the last hour and the host has 40 GiB free".into(),
+        steps: vec![snapshot, memory, start],
+        expires: i64::MAX,
+    };
+    request.hash = request.shown_hash();
+    approvals.ask(&request).expect("the request");
+    step_until(&mut h, "the approval dialog", |h| {
+        h.query_by_label(crate::mcp_strings::mcp_strings().dialog_title)
+            .is_some()
+    });
+    settle(&mut h);
+    shoot(&mut h, &dir, "mcp-approval-dark.png");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&folder);
+}
