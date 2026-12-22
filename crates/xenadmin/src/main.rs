@@ -123,11 +123,14 @@ fn main() -> eframe::Result<()> {
     let service = keyring_service();
     // Before logging starts: the log folder would create the new folder.
     let migration = migrate_legacy(paths.as_ref(), &service);
-    if let cli::Cli::Mcp { config } = command {
-        std::process::exit(run_mcp(paths, config, migration));
+    if let cli::Cli::Mcp { config, http } = command {
+        std::process::exit(run_mcp(paths, config, http, migration));
     }
     let _log_guard = logging::init(paths.as_ref(), branding::APP_ID);
     report_migration(migration);
+    if let cli::Cli::McpToken { rotate } = command {
+        std::process::exit(mcp_token(service, rotate));
+    }
     // `update.toml`: the last update check and the skipped version.
     let update_state = paths
         .as_ref()
@@ -335,11 +338,35 @@ fn report_migration(migration: Option<Result<Migrated, String>>) {
     }
 }
 
-/// `--mcp`: the MCP server on stdin/stdout, with the saved servers, pins
-/// and keyring read only; returns the exit code.
+/// `--mcp-token`: prints the bearer token of the MCP server's HTTP
+/// transport, making one if there is none (or replacing it); returns the
+/// exit code.
+fn mcp_token(service: String, rotate: bool) -> i32 {
+    let store = xen_mcp::token::TokenStore::new(Arc::new(KeyringSecretStore::new(service)));
+    let token = if rotate {
+        store.rotate()
+    } else {
+        store.load_or_create()
+    };
+    match token {
+        Ok(token) => {
+            println!("{token}");
+            0
+        }
+        Err(e) => {
+            eprintln!("the MCP token is kept in the system's keyring, which cannot be used: {e}");
+            1
+        }
+    }
+}
+
+/// `--mcp`: the MCP server on stdin/stdout, or over HTTP on the address
+/// `http`, with the saved servers, pins and keyring read only (but for the
+/// HTTP token's entry); returns the exit code.
 fn run_mcp(
     paths: Option<ConfigPaths>,
     config: Option<std::path::PathBuf>,
+    http: Option<std::net::SocketAddr>,
     migration: Option<Result<Migrated, String>>,
 ) -> i32 {
     let _log_guard = logging::init(paths.as_ref(), &format!("{}-mcp", branding::APP_ID));
@@ -391,18 +418,42 @@ fn run_mcp(
             return 1;
         }
     };
-    let run = xen_mcp::run_stdio(
-        store,
-        branding::originator(),
-        config,
-        audit,
-        Some(approvals),
-        shutdown_signal(),
-    );
-    let code = match runtime.block_on(run) {
+    let originator = branding::originator();
+    let served = match http {
+        None => runtime
+            .block_on(xen_mcp::run_stdio(
+                store,
+                originator,
+                config,
+                audit,
+                Some(approvals),
+                shutdown_signal(),
+            ))
+            .map_err(|e| e.to_string()),
+        Some(address) => runtime.block_on(xen_mcp::run_http(
+            xen_mcp::HttpOptions {
+                address,
+                token: xen_mcp::token::TokenStore::new(Arc::new(KeyringSecretStore::new(
+                    keyring_service(),
+                ))),
+                ready: |url: &str| {
+                    tracing::info!(%url, "MCP over HTTP");
+                    eprintln!("MCP server listening on {url}");
+                },
+            },
+            store,
+            originator,
+            config,
+            audit,
+            Some(approvals),
+            shutdown_signal(),
+        )),
+    };
+    let code = match served {
         Ok(()) => 0,
         Err(e) => {
             tracing::error!(error = %e, "MCP transport");
+            eprintln!("the MCP server stopped: {e}");
             1
         }
     };

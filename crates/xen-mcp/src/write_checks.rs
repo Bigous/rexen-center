@@ -19,7 +19,7 @@ use xen_core::provisioning::{
 };
 use xen_core::{ActionRequest, ConnectionModel, ConnectionView, VmAction, devices, migrate};
 
-use crate::server::{Args, Call, McpServer, Slot, ToolError, resolve};
+use crate::server::{Args, Call, McpServer, SessionState, Slot, ToolError, resolve};
 use crate::writes::{Follow, Prepared, action_name, check_roles, not_offered};
 
 /// Arguments every write tool takes.
@@ -537,6 +537,7 @@ type Disk = (Ref<xapi::Vbd>, Arc<VbdRecord>, Ref<Vdi>, Arc<VdiRecord>);
 /// The server a call is about, and the rules of its configuration.
 struct Ctx<'a> {
     server: &'a McpServer,
+    session: Arc<SessionState>,
     slot: &'a Slot,
     conn: &'a Arc<ConnectionView>,
 }
@@ -589,7 +590,7 @@ impl<'a> Ctx<'a> {
                 self.slot.address
             )));
         }
-        if vm.tags.iter().any(|t| tags.contains(t)) || self.server.allowed_for_session(&vm.uuid) {
+        if vm.tags.iter().any(|t| tags.contains(t)) || self.session.allows(&vm.uuid) {
             return Ok(());
         }
         let guests_named = |name: &str| {
@@ -833,6 +834,7 @@ pub(crate) async fn check(
     let (slot, conn) = server.connection(call, on).await?;
     let ctx = Ctx {
         server,
+        session: call.session.clone(),
         slot,
         conn: &conn,
     };

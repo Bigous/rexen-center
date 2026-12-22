@@ -3,6 +3,7 @@
 //! (arguments, finding a server and an object, the audit entry).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -63,6 +64,35 @@ pub struct Call {
     pub outcome: Option<Outcome>,
     /// The MCP client that made the call, for what the server asks it.
     pub peer: Option<Arc<crate::protocol::Peer>>,
+    /// The session the call belongs to.
+    pub(crate) session: Arc<SessionState>,
+}
+
+/// What one MCP session gathers: its plans and the VMs it made. Sessions
+/// of the HTTP transport share the server but none of this.
+#[derive(Debug, Default)]
+pub(crate) struct SessionState {
+    pub(crate) plans: crate::plans::PlanStore,
+    /// UUIDs of the VMs this session made: allowed until it ends.
+    vms: Mutex<HashSet<String>>,
+}
+
+impl SessionState {
+    /// A VM this session made: the write tools may touch it until the
+    /// session ends.
+    pub(crate) fn allow(&self, uuid: &str) {
+        self.vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uuid.to_ascii_lowercase());
+    }
+
+    pub(crate) fn allows(&self, uuid: &str) -> bool {
+        self.vms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&uuid.to_ascii_lowercase())
+    }
 }
 
 /// A tool's arguments, with typed accessors that refuse wrong types and
@@ -183,9 +213,9 @@ pub struct McpServer {
     problems: Mutex<HashMap<String, String>>,
     pub(crate) audit: AuditLog,
     pub(crate) timings: Timings,
-    /// UUIDs of the VMs this session made: allowed until it ends.
-    session_vms: Mutex<HashSet<String>>,
-    pub(crate) plans: crate::plans::PlanStore,
+    /// Numbers the plans and approvals of every session, so that no two
+    /// share an id.
+    plan_numbers: AtomicU64,
     /// Where the window's approvals are exchanged (`approval = "window"`).
     pub(crate) approvals: Option<crate::approval::Approvals>,
 }
@@ -252,8 +282,7 @@ impl McpServer {
             problems: Mutex::new(HashMap::new()),
             audit,
             timings,
-            session_vms: Mutex::new(HashSet::new()),
-            plans: crate::plans::PlanStore::default(),
+            plan_numbers: AtomicU64::new(1),
             approvals,
         });
         tokio::spawn(pump(Arc::downgrade(&server), notifications));
@@ -319,20 +348,9 @@ impl McpServer {
         self.config.writes.enabled
     }
 
-    /// A VM this session made: the write tools may touch it until the
-    /// session ends.
-    pub(crate) fn allow_for_session(&self, uuid: &str) {
-        self.session_vms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(uuid.to_ascii_lowercase());
-    }
-
-    pub(crate) fn allowed_for_session(&self, uuid: &str) -> bool {
-        self.session_vms
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(&uuid.to_ascii_lowercase())
+    /// The next plan or approval number.
+    pub(crate) fn plan_number(&self) -> u64 {
+        self.plan_numbers.fetch_add(1, Ordering::Relaxed)
     }
 
     /// The slot's connection as last published.

@@ -962,8 +962,8 @@ by name. Every write tool can say what it would do without doing it
 change: the assistant passing `confirm: true`, a question in the MCP
 client, or a dialog in the running window. It speaks JSON-RPC
 over standard input and output (protocol revisions 2024-11-05 to
-2025-11-25); logs go to stderr and `logs/rexen-center-mcp.*.log`, never to
-stdout.
+2025-11-25), or [over HTTP](#mcp-over-http) with `--http`; logs go to
+stderr and `logs/rexen-center-mcp.*.log`, never to stdout.
 
 It uses the window's configuration folder, read only:
 
@@ -973,7 +973,8 @@ It uses the window's configuration folder, read only:
 - it accepts only **pinned certificates** (`known_servers.toml`): an
   unknown or changed certificate is refused and `list_servers` says why.
   Connect once in the window to trust it;
-- it never changes the saved list, the pins or the keyring, and never sends
+- it never changes the saved list, the pins or the keyring (but for one
+  entry of its own, the token of the HTTP transport), and never sends
   a password, session reference or keyring detail to the client, the log
   or the audit log.
 
@@ -1017,6 +1018,131 @@ Claude Desktop's `claude_desktop_config.json`):
 `--mcp-config <file>` reads another file than `mcp.toml`. On Windows the
 release build has no console window, but its standard input and output
 still work through the pipes an MCP client gives it.
+
+</details>
+
+<a id="mcp-over-http"></a>
+<details>
+<summary><b>Over HTTP: a client that cannot start the program, or on another machine</b></summary>
+
+`rexencenter --mcp --http` serves the same tools, resources, rules and
+audit log over MCP's Streamable HTTP, until it is stopped (Ctrl+C or
+SIGTERM), when it logs out of every server:
+
+```sh
+rexencenter --mcp --http 127.0.0.1:8765
+# MCP server listening on http://127.0.0.1:8765/mcp     (on stderr)
+```
+
+Without an address it listens on `127.0.0.1` and a free port, which it
+prints. Prefer stdio when the client can start the program itself: it opens
+no port.
+
+#### The token
+
+Every request needs a bearer token. It is made on the first start and kept
+in the system's keyring, never in a file; without a keyring the HTTP server
+does not start.
+
+```sh
+rexencenter --mcp-token            # prints it (and makes it, if there is none)
+rexencenter --mcp-token --rotate   # replaces it and prints the new one
+```
+
+A running server refuses the old token within a few seconds of `--rotate`.
+Whoever has the token can do everything `mcp.toml` allows, so treat it as a
+password. The release build for Windows has no console window: pipe the
+command to see what it prints (`rexencenter --mcp-token | Out-String` in
+PowerShell).
+
+#### Clients
+
+Claude Code:
+
+```sh
+claude mcp add --scope user --transport http rexen-center \
+  http://127.0.0.1:8765/mcp \
+  --header "Authorization: Bearer $(rexencenter --mcp-token)"
+```
+
+That writes the token into Claude Code's configuration. In a project's
+`.mcp.json`, name an environment variable instead:
+
+```json
+{
+  "mcpServers": {
+    "rexen-center": {
+      "type": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": { "Authorization": "Bearer ${REXEN_MCP_TOKEN}" }
+    }
+  }
+}
+```
+
+Claude Desktop starts local servers over stdio, so on the same machine use
+the stdio registration above. Its custom connectors connect from
+Anthropic's cloud, not from your computer, and do not reach a loopback or
+private address. To reach a ReXen Center on another machine, let it start a
+bridge such as [`mcp-remote`](https://github.com/punkpeye/mcp-remote) in
+`claude_desktop_config.json` (the space is in `env` because of a bug with
+spaces in `args` on Windows):
+
+```json
+{
+  "mcpServers": {
+    "rexen-center": {
+      "command": "npx",
+      "args": ["mcp-remote", "https://console.example:8765/mcp",
+               "--header", "Authorization:${AUTH_HEADER}"],
+      "env": { "AUTH_HEADER": "Bearer <the token>" }
+    }
+  }
+}
+```
+
+#### Who may connect: `[http]` in `mcp.toml`
+
+```toml
+[http]
+# Serve an address other machines reach. Needs cert and key too.
+allow_remote = false
+# The certificate chain and its private key, PEM files (a relative path
+# starts at the folder of mcp.toml). With them, loopback is HTTPS as well.
+cert = "mcp.cert.pem"
+key = "mcp.key.pem"
+# Browser origins that may connect. Empty: no browser page.
+allowed_origins = []
+```
+
+Only this machine can connect unless `allow_remote = true` **and** there is
+a certificate; otherwise an address such as `0.0.0.0:8765` stops the start,
+with the reason. `allow_remote` exposes to your network a program that can
+read every configured pool and make every change `mcp.toml` allows, with the
+token as the only thing between: open the port in the firewall to the
+machines that need it only, keep the allow-lists short, and prefer an
+`approval` mode that asks a person. The certificate must be one the client
+trusts, and is read when the server starts.
+
+With `approval = "client"` the question reaches the person at the MCP
+client. With `approval = "window"` it appears in the ReXen Center window of
+the machine that **runs the server**: with a client on another machine, the
+person who approves has to be at the server's.
+
+#### Details
+
+- One endpoint, `/mcp`. `POST` takes one message (at most 1 MiB, no
+  batches) and answers with JSON, or with an event stream when the client
+  is asked something or the result takes more than 10 seconds. `DELETE`
+  ends the session. `GET` is `405`: the server sends nothing on its own,
+  and streams cannot be resumed.
+- Up to 32 sessions, each with its own plans and the VMs it made. When all
+  are taken, one unused for 10 minutes gives way to a new one; its client
+  gets `404` and initializes again.
+- A client that disconnects does not cancel the operation it started: it
+  ends, and the audit log has its result.
+- Refusals: `403` for an origin that is not listed, `401` without the right
+  token, `413` for a body over the limit, `503` when no session is free.
 
 </details>
 
@@ -1067,7 +1193,8 @@ the start with an error instead of leaving the server in another mode than
 intended. A file written before groups existed behaves exactly as it did:
 `enabled = true` alone lists the same eight tools. Optional timings:
 `connect_wait_seconds` (30), `operation_timeout_seconds` (600),
-`performance_wait_seconds` (60), `approval_wait_seconds` (300).
+`performance_wait_seconds` (60), `approval_wait_seconds` (300). The `[http]`
+section is described [above](#mcp-over-http).
 
 #### Tools
 
@@ -1216,10 +1343,9 @@ step it ran.
 
 #### Not supported yet
 
-There is no HTTP transport. It would be a second front end on the same
-server object (`xen_mcp::McpServer`): a local `hyper` listener taking the
-"Streamable HTTP" `POST` bodies to the same request handler, with a bearer
-token and the `Origin` check the specification asks for. Operations on
+Over HTTP there is no OAuth, and one token serves every client. The
+2026-07-28 revision of the protocol, whose HTTP transport has no sessions,
+is not spoken: the client must speak 2025-11-25 or an older one. Operations on
 hosts, pools, storage repositories, networks, HA, AD, vApps, scheduled
 snapshots and disaster recovery, a VM's vCPUs, GPUs, USB devices and
 vTPMs, migration to another pool, and performance alert settings are not
@@ -1659,11 +1785,19 @@ end to end:
   expiry; approval by `confirm`, by the client (accepted, declined, a
   client that cannot ask) and by the window (approved, rejected, no
   window, a request rewritten on the way), and the audit lines of each.
+  Over HTTP (`http.rs`, the same scripted client through `POST`s): a read,
+  a refused and an allowed write; each status (`400` to `503`); sessions
+  that are limited and do not see each other's plans; the approval asked on
+  the stream of the call, declined, accepted, answered by another session
+  and by nobody; a slow result, and one whose connection was lost; a
+  replaced token; TLS, and the addresses refused without it; and no token
+  or session id in a log, the audit log or a response (`http_secrets.rs`).
   `app/tests/mcp_approval.rs` runs the real MCP server and the window
   together: a plan approved and a call rejected in the dialog, and a
   changed request that cannot be approved. `crates/xenadmin/tests/mcp_stdio.rs` runs
   `rexencenter --mcp` itself over real stdin and stdout and checks that the
-  configuration folder is only read;
+  configuration folder is only read, and `mcp_http.rs` that `--http` does not
+  start on an address that is not allowed or without a keyring;
 - the move from the former name (`crates/xen-core/src/migration.rs`, and
   `crates/xenadmin/tests/migration.rs` end to end with the real program):
   only the old folder (copied with its saved passwords, logs left out, the
@@ -1952,7 +2086,7 @@ same directory explains how to rebuild it with opam.
 | `crates/xen-core` | UI-independent backend: the connection manager and per-connection actors (login, TOFU, redirect, heartbeat, reconnection), the live object cache (one map per class), its tree and the facts derived from it (VM home, SR state, host memory, NIC and network names), the VM and host operations (when each is offered, how each runs as XAPI tasks), VM creation, templates, snapshots and disks (`provisioning`, `provision_run`), storage (`storage`, `storage_run`), networking (`network`, `network_run`), pools and pool and server settings (`pool`, `properties`, `pool_run`), high availability and Active Directory (`ha`, `ad`, `ha_run`), XVA files and the import and export wizards' rules (`xva`: the streaming verifier, XXH64, `ova.xml`, `.gz`) and the transfers (`xva_run`), OVF/OVA packages and disk images (`ovf`: the descriptor read with roxmltree and written with quick-xml; `ovf_package`: folders and OVAs, manifests and signatures; `ova`: tar; `disk_image`: VHD, raw, ISO and the formats refused; `ovf_rules`: the wizards' rules) and their transfers (`ovf_run`), the Migrate / Move / Copy wizard's rules and runs (`migrate`, `migrate_run`), vApps (`vapp`, `vapp_run`), scheduled snapshots (`vmss`, `vmss_run`) and disaster recovery (`dr`, `dr_run`), folders, tags and custom fields (`org`, `org_run`), GPUs, USB, vTPMs and memory settings (`devices`, `memory`, `devices_run`), the external SSH and Remote Desktop consoles (`consoles`) and searches (`search`: the model and the `.xensearch` XML; `search_eval`: properties, filters, grouping, views and built-in searches; `search_metrics`: the Search tab's figures), the consoles (finding a VM's console, opening it, reconnecting), the performance feeds and default graphs, alerts and the perfmon settings, the RBAC check, the operation history, settings, known servers and the keyring store. |
 | `crates/xen-rrd` | XAPI performance data: the `rrd_updates`, `host_rrds` and `vm_rrds` client (JSON or XML, the session reference kept out of logs and errors), their parsers, and the four archives the graphs draw from. |
 | `crates/xen-vnc` | VNC client for XAPI consoles: the `CONNECT` tunnel, the RFB protocol and decoders, the framebuffer, XT scancodes, and a fake guest console for tests (feature `testing`). Its ZRLE decoder derives from [vnc-rs](https://github.com/HsuJv/vnc-rs) 0.6.1 (MIT, see `crates/xen-vnc/LICENSE-vnc-rs`). |
-| `crates/xen-mcp` | The MCP server (`rexencenter --mcp`): the JSON-RPC stdio transport, the tools and resources over `xen-core`'s cache and operations, `mcp.toml`, the write rules and the audit log. |
+| `crates/xen-mcp` | The MCP server (`rexencenter --mcp`): the JSON-RPC handler with its stdio and HTTP transports, the HTTP token, the tools and resources over `xen-core`'s cache and operations, `mcp.toml`, the write rules and the audit log. |
 | `crates/xen-update` | The updates: the GitHub release check and download (reqwest over rustls, the system's certificate authorities and proxy), semantic version comparison, how the running copy was installed (`method`: a platform-neutral core over a probe of the system), the package for that method and architecture, the SHA-256 check against `SHA256SUMS` and the release key's minisign signature of it (`signature`), the daily throttle and skipped version (`update.toml`), the in-place swap with rollback and the installer hand-over (`apply`), the flow the window drives (`updater`), and a fake release server for tests (feature `testing`). |
 | `crates/xenadmin` | The egui/eframe desktop app, built as the `rexencenter` program; its message catalogue's English export and translation guide are in `locales/`. |
 | `packaging/` | The release package scripts and the icon: SVG sources, the eight concepts, rendered sizes and the renderer (not a crate). |

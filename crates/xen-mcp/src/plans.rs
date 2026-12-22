@@ -32,7 +32,6 @@
 //! what was shown.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -209,16 +208,11 @@ impl Plan {
 #[derive(Debug, Default)]
 pub struct PlanStore {
     plans: Mutex<Vec<Plan>>,
-    next: AtomicU64,
 }
 
 impl PlanStore {
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Plan>> {
         self.plans.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn number(&self) -> u64 {
-        self.next.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     fn set_state(&self, id: &str, state: State) {
@@ -332,10 +326,10 @@ async fn run(server: &McpServer, call: &mut Call, name: &str, args: &Args<'_>) -
         "plan_execute" => execute(server, call, args).await,
         "plan_list" => {
             args.only(&[])?;
-            let plans: Vec<Value> = server.plans.lock().iter().map(Plan::view).collect();
+            let plans: Vec<Value> = call.session.plans.lock().iter().map(Plan::view).collect();
             Ok(json!({"count": plans.len(), "plans": plans}))
         }
-        _ => cancel(server, call, args),
+        _ => cancel(call, args),
     }
 }
 
@@ -432,7 +426,10 @@ async fn propose(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
             )));
         }
         let arguments = step_arguments(raw.get("arguments").unwrap_or(&Value::Null), n)?;
-        let mut step_call = Call::default();
+        let mut step_call = Call {
+            session: call.session.clone(),
+            ..Call::default()
+        };
         let checked = writes::prepare(server, &mut step_call, tool_name, &Args(&arguments)).await;
         let vm = touched(step_call.target.as_ref());
         let arguments = Value::Object(arguments);
@@ -506,7 +503,7 @@ async fn propose(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
     );
     let created = SystemTime::now();
     let plan = Plan {
-        id: format!("plan-{}-{}", server.plans.number(), &hash[..8]),
+        id: format!("plan-{}-{}", server.plan_number(), &hash[..8]),
         title,
         rationale,
         steps,
@@ -546,7 +543,8 @@ async fn propose(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
             "has a refused step"
         }
     ));
-    let mut plans = server.plans.lock();
+    let session = call.session.clone();
+    let mut plans = session.plans.lock();
     while plans.len() >= MAX_PLANS {
         let finished = plans
             .iter()
@@ -558,10 +556,11 @@ async fn propose(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
     Ok(out)
 }
 
-fn cancel(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolResult {
+fn cancel(call: &mut Call, args: &Args<'_>) -> ToolResult {
     args.only(&["plan"])?;
     let id = args.req_str("plan")?;
-    let mut plans = server.plans.lock();
+    let session = call.session.clone();
+    let mut plans = session.plans.lock();
     let Some(plan) = plans.iter_mut().find(|p| p.id == id) else {
         return Err(ToolError::Invalid(format!("no plan has the id '{id}'")));
     };
@@ -615,7 +614,8 @@ async fn execute(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
     let confirm = args.bool("confirm")?;
     // Taken under the lock, so that a plan runs once.
     let plan = {
-        let mut plans = server.plans.lock();
+        let session = call.session.clone();
+        let mut plans = session.plans.lock();
         let Some(plan) = plans.iter_mut().find(|p| p.id == id) else {
             return Err(ToolError::Invalid(format!(
                 "no plan has the id '{id}' (see plan_list)"
@@ -657,7 +657,9 @@ async fn execute(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
         plan.clone()
     };
     if let Some(why) = changed_since_proposed(server, &plan) {
-        server.plans.set_state(&plan.id, State::Void(why.clone()));
+        call.session
+            .plans
+            .set_state(&plan.id, State::Void(why.clone()));
         return Err(ToolError::Refused(format!(
             "the plan is void: {why} (propose it again)"
         )));
@@ -674,18 +676,20 @@ async fn execute(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
     match approve(server, call, &request, &plan.content()).await {
         Ok(()) => {}
         Err(Stop::Rejected(e)) => {
-            server.plans.set_state(&plan.id, State::Rejected);
+            call.session.plans.set_state(&plan.id, State::Rejected);
             return Err(e);
         }
         // Nobody could be asked: the plan stays as it was.
         Err(Stop::NotAsked(e)) => {
-            server.plans.set_state(&plan.id, State::Proposed);
+            call.session.plans.set_state(&plan.id, State::Proposed);
             return Err(e);
         }
     }
     // The person may have taken a while.
     if let Some(why) = changed_since_proposed(server, &plan) {
-        server.plans.set_state(&plan.id, State::Void(why.clone()));
+        call.session
+            .plans
+            .set_state(&plan.id, State::Void(why.clone()));
         return Err(ToolError::Refused(format!(
             "the plan is void: {why} (propose it again)"
         )));
@@ -699,7 +703,10 @@ async fn execute(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
             continue;
         }
         let started = Instant::now();
-        let mut step_call = Call::default();
+        let mut step_call = Call {
+            session: call.session.clone(),
+            ..Call::default()
+        };
         let arguments = step.arguments.as_object().cloned().unwrap_or_default();
         let outcome =
             match writes::prepare(server, &mut step_call, &step.tool, &Args(&arguments)).await {
@@ -752,7 +759,7 @@ async fn execute(server: &McpServer, call: &mut Call, args: &Args<'_>) -> ToolRe
             None => format!("{} step(s) succeeded", plan.steps.len()),
         }
     ));
-    server.plans.set_state(&plan.id, state);
+    call.session.plans.set_state(&plan.id, state);
     let mut out = json!({
         "plan": plan.id,
         "status": if stopped.is_some() { "stopped" } else { "completed" },
@@ -943,7 +950,7 @@ pub(crate) async fn approve_call(
     let title = prepared.summary.clone();
     let hash = content_hash(&title, "", [(tool, &arguments)].into_iter());
     let request = Request {
-        id: format!("call-{}-{}", server.plans.number(), &hash[..8]),
+        id: format!("call-{}-{}", server.plan_number(), &hash[..8]),
         hash: hash.clone(),
         client: call.peer.as_ref().map_or_else(String::new, |p| p.name()),
         title: title.clone(),

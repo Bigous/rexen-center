@@ -5639,10 +5639,16 @@ dependencies = [
 name = "xen-mcp"
 version = "0.5.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "toml",
  "tracing",
  "tracing-subscriber",

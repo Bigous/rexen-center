@@ -35,6 +35,16 @@
 //! # exact names).
 //! [writes.allow_targets]
 //! "10.0.0.1" = { srs = ["nfs-lab"], networks = ["lab-net"], hosts = ["host-2"] }
+//!
+//! # Only for the HTTP transport (`--mcp --http`).
+//! [http]
+//! # Serve an address other machines reach; needs `cert` and `key`.
+//! allow_remote = false
+//! # PEM files (a relative path starts at this file's folder).
+//! cert = "mcp.cert.pem"
+//! key = "mcp.key.pem"
+//! # Browser origins that may connect. Empty: none.
+//! allowed_origins = []
 //! ```
 //!
 //! A missing file means the defaults: every saved server, read only. An
@@ -42,7 +52,8 @@
 //! silently leave the server in another mode than intended.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use xapi::Endpoint;
@@ -57,6 +68,7 @@ pub struct McpConfig {
     /// Saved servers to connect to; empty means all of them.
     pub servers: Vec<String>,
     pub writes: WriteConfig,
+    pub http: HttpConfig,
     /// How long a tool waits for a server that is still connecting.
     pub connect_wait_seconds: u64,
     /// How long a write tool waits for its operation to finish.
@@ -73,6 +85,7 @@ impl Default for McpConfig {
         Self {
             servers: Vec::new(),
             writes: WriteConfig::default(),
+            http: HttpConfig::default(),
             connect_wait_seconds: 30,
             operation_timeout_seconds: 600,
             performance_wait_seconds: 60,
@@ -212,6 +225,50 @@ impl WriteConfig {
     }
 }
 
+/// Who may connect to the HTTP transport.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Addresses other than loopback may be served (with TLS).
+    pub allow_remote: bool,
+    /// The certificate chain, a PEM file.
+    pub cert: Option<PathBuf>,
+    /// Its private key, a PEM file.
+    pub key: Option<PathBuf>,
+    /// Browser origins that may connect.
+    pub allowed_origins: Vec<String>,
+}
+
+impl HttpConfig {
+    /// Refuses, with the reason, an address the configuration does not
+    /// allow.
+    pub fn check(&self, address: SocketAddr) -> Result<(), String> {
+        let tls = match (&self.cert, &self.key) {
+            (Some(_), Some(_)) => true,
+            (None, None) => false,
+            _ => return Err("[http] in mcp.toml needs both `cert` and `key`, or neither".into()),
+        };
+        if address.ip().to_canonical().is_loopback() || (self.allow_remote && tls) {
+            return Ok(());
+        }
+        let missing = match (self.allow_remote, tls) {
+            (false, false) => "`allow_remote = true`, and a certificate (`cert` and `key`)",
+            (false, true) => "`allow_remote = true`",
+            _ => "a certificate (`cert` and `key`)",
+        };
+        Err(format!(
+            "{address} can be reached from other machines: that needs {missing} in [http] of mcp.toml"
+        ))
+    }
+
+    /// Makes the relative paths start at `folder`.
+    fn resolve_in(&mut self, folder: &Path) {
+        for path in [&mut self.cert, &mut self.key].into_iter().flatten() {
+            *path = folder.join(&*path);
+        }
+    }
+}
+
 /// Why `mcp.toml` could not be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -232,7 +289,12 @@ impl McpConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(ConfigError(format!("{}: {e}", path.display()))),
         };
-        Self::parse(&text).map_err(|e| ConfigError(format!("{}: {}", path.display(), e.0)))
+        let mut config =
+            Self::parse(&text).map_err(|e| ConfigError(format!("{}: {}", path.display(), e.0)))?;
+        if let Some(folder) = path.parent() {
+            config.http.resolve_in(folder);
+        }
+        Ok(config)
     }
 
     /// Parses the file's text.
@@ -362,6 +424,32 @@ plan_expiry_minutes = 5
         assert!(McpConfig::parse("[writes]\ngroups = [\"disk\"]\n").is_err());
         assert!(McpConfig::parse("[writes]\napproval = \"ask\"\n").is_err());
         assert!(McpConfig::parse("[writes.allow_targets]\n\"a\" = { vms = [\"x\"] }\n").is_err());
+    }
+
+    #[test]
+    fn only_loopback_unless_remote_is_allowed_with_tls() {
+        let check = |text: &str, address: &str| {
+            McpConfig::parse(text)
+                .unwrap()
+                .http
+                .check(address.parse().unwrap())
+        };
+        for loopback in ["127.0.0.1:0", "[::1]:80", "[::ffff:127.0.0.1]:80"] {
+            assert_eq!(check("", loopback), Ok(()));
+        }
+        let tls = "cert = \"c\"\nkey = \"k\"\n";
+        for remote in ["0.0.0.0:80", "192.0.2.1:80", "[::]:80"] {
+            let e = check("", remote).unwrap_err();
+            assert!(e.contains("allow_remote") && e.contains("cert"), "{e}");
+            let e = check("[http]\nallow_remote = true\n", remote).unwrap_err();
+            assert!(!e.contains("allow_remote") && e.contains("cert"), "{e}");
+            let e = check(&format!("[http]\n{tls}"), remote).unwrap_err();
+            assert!(e.contains("allow_remote") && !e.contains("cert"), "{e}");
+            let both = format!("[http]\nallow_remote = true\n{tls}");
+            assert_eq!(check(&both, remote), Ok(()));
+        }
+        assert!(check("[http]\ncert = \"c\"\n", "127.0.0.1:0").is_err());
+        assert!(McpConfig::parse("[http]\nallow_remot = true\n").is_err());
     }
 
     #[test]

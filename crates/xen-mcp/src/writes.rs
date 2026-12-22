@@ -326,14 +326,20 @@ pub(crate) async fn execute(
     if prepared.makes_vm
         && let Some(made) = created.as_ref()
     {
-        keep_manageable(server, &prepared, made, &mut out).await;
+        keep_manageable(server, call, &prepared, made, &mut out).await;
     }
     Ok(out)
 }
 
 /// A VM this session made stays allowed for the session, and is given the
 /// server's first allow tag so that it stays allowed afterwards.
-async fn keep_manageable(server: &McpServer, prepared: &Prepared, made: &Ref<Vm>, out: &mut Value) {
+async fn keep_manageable(
+    server: &McpServer,
+    call: &Call,
+    prepared: &Prepared,
+    made: &Ref<Vm>,
+    out: &mut Value,
+) {
     let conn = &prepared.conn;
     let state = server.backend.state();
     let Some(record) = state
@@ -345,7 +351,7 @@ async fn keep_manageable(server: &McpServer, prepared: &Prepared, made: &Ref<Vm>
     if record.is_a_template {
         return;
     }
-    server.allow_for_session(&record.uuid);
+    call.session.allow(&record.uuid);
     let Some(tag) = &prepared.tag_created else {
         out["note"] = json!(
             "the new VM is allowed for this session only: no `[writes.allow_tags]` entry names a tag to give it"

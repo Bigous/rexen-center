@@ -21,22 +21,21 @@
 //! * Every tool call and resource read goes to an audit log ([`audit`]).
 //! * Nothing hands out a password, a session reference or the keyring: the
 //!   backend holds them and no view includes them ([`views`]).
-//! * The transport is stdio ([`protocol`]): one JSON-RPC message per line.
-//!   An HTTP transport (MCP "Streamable HTTP") would be a second front end
-//!   on the same [`McpServer`]: a local `hyper` server (already a workspace
-//!   dependency) taking `POST /mcp` bodies to the same request handler,
-//!   with a bearer token and the `Origin` check the specification asks for.
-//!   It is not built in this phase.
+//! * Two transports lead to the same request handler ([`protocol`]):
+//!   stdio, one JSON-RPC message per line, and with `--http` MCP's
+//!   Streamable HTTP ([`http`]), behind a bearer token ([`token`]).
 
 pub mod approval;
 pub mod audit;
 pub mod config;
+pub mod http;
 pub mod perf;
 pub mod plans;
 pub mod protocol;
 mod reads;
 pub mod resources;
 pub mod server;
+pub mod token;
 pub mod tools;
 pub mod views;
 mod write_checks;
@@ -74,6 +73,58 @@ impl<S: SecretStore> SecretStore for ReadOnlySecrets<S> {
     }
 }
 
+fn backend_options(store: Arc<Store>, originator: String) -> BackendOptions {
+    BackendOptions {
+        originator,
+        store,
+        // The MCP server makes only the calls a tool asks for.
+        updates_auto_check: false,
+        ..BackendOptions::default()
+    }
+}
+
+/// How long a running HTTP server uses the token it read before asking
+/// the keyring again.
+const TOKEN_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What [`run_http`] serves on.
+pub struct HttpOptions<F> {
+    pub address: std::net::SocketAddr,
+    /// The keyring entry of the bearer token.
+    pub token: token::TokenStore,
+    /// Gets the endpoint's address once the server listens.
+    pub ready: F,
+}
+
+/// Runs the MCP server over HTTP until `stop` resolves (a termination
+/// signal), then logs out of every server. An error is the reason nothing
+/// was served.
+pub async fn run_http(
+    http: HttpOptions<impl FnOnce(&str)>,
+    store: Arc<Store>,
+    originator: String,
+    config: McpConfig,
+    audit: AuditLog,
+    approvals: Option<approval::Approvals>,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    let listener = http::Listener::bind(http.address, &config.http).await?;
+    let token = token::TokenGuard::open(http.token, TOKEN_REFRESH)
+        .await
+        .map_err(|e| {
+            format!("the MCP token is kept in the system's keyring, which cannot be used: {e}")
+        })?;
+    let server =
+        McpServer::start_with(backend_options(store, originator), config, audit, approvals).await;
+    (http.ready)(&listener.url());
+    listener
+        .serve(server.clone(), token, http::Limits::default(), stop)
+        .await;
+    tracing::info!("termination signal; stopping the MCP server");
+    server.shutdown().await;
+    Ok(())
+}
+
 /// Runs the MCP server on standard input and output until the client
 /// closes standard input or `stop` resolves (a termination signal), then
 /// logs out of every server.
@@ -85,14 +136,8 @@ pub async fn run_stdio(
     approvals: Option<approval::Approvals>,
     stop: impl std::future::Future<Output = ()>,
 ) -> std::io::Result<()> {
-    let options = BackendOptions {
-        originator,
-        store,
-        // The MCP server makes only the calls a tool asks for.
-        updates_auto_check: false,
-        ..BackendOptions::default()
-    };
-    let server = McpServer::start_with(options, config, audit, approvals).await;
+    let server =
+        McpServer::start_with(backend_options(store, originator), config, audit, approvals).await;
     let result = tokio::select! {
         r = protocol::serve(tokio::io::stdin(), tokio::io::stdout(), server.clone()) => r,
         () = stop => {

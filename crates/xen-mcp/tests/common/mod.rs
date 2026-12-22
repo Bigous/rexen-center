@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod http;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -116,6 +118,11 @@ impl Client {
             server_write,
             server.clone(),
         ));
+        Self::attach(client_end, server, audit_dir).await
+    }
+
+    /// The scripted client on `client_end`, once initialized.
+    async fn attach(client_end: DuplexStream, server: Arc<McpServer>, audit_dir: PathBuf) -> Self {
         let (read, writer) = tokio::io::split(client_end);
         let mut client = Self {
             writer,

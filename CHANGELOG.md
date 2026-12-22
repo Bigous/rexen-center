@@ -29,8 +29,20 @@ All notable changes to ReXen Center. Versions follow the workspace version in
   steps, bound to a hash of what it showed. New read tools for planning:
   `list_templates`, `list_isos`, `list_tasks`, `get_vm_metrics_summary`.
   A configuration written before this lists the same tools and behaves as
-  it did. Not in this change: the HTTP transport, and a tool to change
-  vCPUs (the window has no such operation to reuse).
+  it did. Not in this change: a tool to change vCPUs (the window has no
+  such operation to reuse).
+- **MCP over HTTP**
+  (for [#26](https://github.com/carcamano/rexen-center/issues/26)):
+  `rexencenter --mcp --http [<address>:<port>]` serves the same tools,
+  rules and audit log over MCP's Streamable HTTP, for a client that cannot
+  start the program or runs on another machine. Every request needs a
+  bearer token, made on the first start and kept in the system's keyring;
+  `--mcp-token` prints it and `--mcp-token --rotate` replaces it, also for
+  a server already running. Only this machine can connect unless
+  `[http]` in `mcp.toml` has `allow_remote = true` and a certificate, and
+  no browser page unless its origin is listed. Each session has its own
+  plans and VMs, and `approval = "client"` asks on the stream of the call
+  that waits. stdio stays the default and is unchanged.
 
 ## 0.5.0 — 2026-12-13
 

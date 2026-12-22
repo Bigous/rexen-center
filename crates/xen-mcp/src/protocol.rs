@@ -1,5 +1,6 @@
-//! The Model Context Protocol over a byte stream: JSON-RPC 2.0 messages,
-//! one per line (the stdio transport). Requests are handled concurrently
+//! The Model Context Protocol: the request handler both transports use, and
+//! the stdio transport, JSON-RPC 2.0 messages over a byte stream, one per
+//! line ([`crate::http`] is the other one). Requests are handled concurrently
 //! (a write tool waiting for its operation does not hold up a list), and
 //! responses are written whole, one per line, as they are ready.
 //!
@@ -23,13 +24,13 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{mpsc, oneshot};
 use xen_core::branding;
 
-use crate::server::{Args, Call, McpServer, ToolError};
+use crate::server::{Args, Call, McpServer, SessionState, ToolError};
 
 /// Revisions this server speaks, newest first.
 pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const PARSE_ERROR: i64 = -32700;
-const INVALID_REQUEST: i64 = -32600;
+pub(crate) const PARSE_ERROR: i64 = -32700;
+pub(crate) const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 /// MCP's "resource not found".
@@ -58,13 +59,13 @@ Several changes go in one plan (plan_propose, then plan_execute), which the user
 }
 
 /// A JSON-RPC error.
-struct RpcError {
+pub(crate) struct RpcError {
     code: i64,
     message: String,
 }
 
 impl RpcError {
-    fn new(code: i64, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
@@ -72,11 +73,18 @@ impl RpcError {
     }
 }
 
-/// The MCP client at the other end: what it said about itself, and the
-/// requests the server sends it.
+/// The MCP client at the other end, and the way to send it a request: the
+/// one pipe of stdio, or the stream answering one HTTP `POST`.
 #[derive(Debug)]
 pub struct Peer {
     tx: mpsc::UnboundedSender<String>,
+    client: Arc<Client>,
+}
+
+/// What a session's client said about itself, and the server's requests it
+/// has not answered yet.
+#[derive(Debug)]
+struct Client {
     waiting: Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>,
     next: AtomicU64,
     /// `clientInfo.name` (and version) of `initialize`.
@@ -86,20 +94,22 @@ pub struct Peer {
     elicitation: Mutex<Option<bool>>,
 }
 
-impl Peer {
-    fn new(tx: mpsc::UnboundedSender<String>) -> Self {
+impl Default for Client {
+    fn default() -> Self {
         Self {
-            tx,
             waiting: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             name: Mutex::new("an MCP client".to_owned()),
             elicitation: Mutex::new(None),
         }
     }
+}
 
+impl Peer {
     /// The client's name, for the person who approves what it asks.
     pub fn name(&self) -> String {
-        self.name
+        self.client
+            .name
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
@@ -107,7 +117,8 @@ impl Peer {
 
     /// Whether the client can ask the person a question for the server.
     pub fn can_elicit(&self) -> bool {
-        self.elicitation
+        self.client
+            .elicitation
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
@@ -117,12 +128,55 @@ impl Peer {
     /// `mode: "form"`; a 2025-06-18 client knows no such field).
     pub fn names_modes(&self) -> bool {
         *self
+            .client
             .elicitation
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             == Some(true)
     }
 
+    /// Sends the client a request and waits for its result.
+    pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        wait: Duration,
+    ) -> Result<Value, String> {
+        let id = format!(
+            "server-{}",
+            self.client.next.fetch_add(1, Ordering::Relaxed)
+        );
+        let (tx, rx) = oneshot::channel();
+        self.client
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(id.clone(), tx);
+        let line =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        // A closed HTTP stream cannot bring the question to the person.
+        let answer = if self.tx.send(line).is_err() {
+            None
+        } else {
+            tokio::select! {
+                answer = tokio::time::timeout(wait, rx) => Some(answer),
+                () = self.tx.closed() => None,
+            }
+        };
+        self.client
+            .waiting
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        match answer {
+            Some(Ok(Ok(result))) => result,
+            None | Some(Ok(Err(_))) => Err("the client is gone".into()),
+            Some(Err(_)) => Err(format!("no answer in {} s", wait.as_secs())),
+        }
+    }
+}
+
+impl Client {
     fn learn(&self, params: &Map<String, Value>) {
         if let Some(info) = params.get("clientInfo") {
             let name = info.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -155,36 +209,6 @@ impl Peer {
             .unwrap_or_else(PoisonError::into_inner) = elicitation;
     }
 
-    /// Sends the client a request and waits for its result.
-    pub async fn request(
-        &self,
-        method: &str,
-        params: Value,
-        wait: Duration,
-    ) -> Result<Value, String> {
-        let id = format!("server-{}", self.next.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = oneshot::channel();
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(id.clone(), tx);
-        let line =
-            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
-        if self.tx.send(line).is_err() {
-            return Err("the client is gone".into());
-        }
-        let answer = tokio::time::timeout(wait, rx).await;
-        self.waiting
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
-        match answer {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err("the client is gone".into()),
-            Err(_) => Err(format!("no answer in {} s", wait.as_secs())),
-        }
-    }
-
     /// A response of the client to a request of ours.
     fn answered(&self, message: &Map<String, Value>) {
         let Some(id) = message.get("id").and_then(Value::as_str) else {
@@ -211,14 +235,36 @@ impl Peer {
     }
 }
 
-/// The session: its negotiated revision and its client.
-#[derive(Debug)]
-struct Session {
+/// The session: its negotiated revision, its client and what it gathered.
+#[derive(Debug, Default)]
+pub(crate) struct Session {
     version: Mutex<Option<String>>,
-    peer: Arc<Peer>,
+    client: Arc<Client>,
+    state: Arc<SessionState>,
 }
 
 impl Session {
+    /// The session's client, reached through `tx`.
+    pub(crate) fn peer(&self, tx: mpsc::UnboundedSender<String>) -> Arc<Peer> {
+        Arc::new(Peer {
+            tx,
+            client: self.client.clone(),
+        })
+    }
+
+    /// The negotiated revision, once initialized.
+    pub(crate) fn version(&self) -> Option<String> {
+        self.version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// A response of the client to a request of ours.
+    pub(crate) fn answered(&self, message: &Map<String, Value>) {
+        self.client.answered(message);
+    }
+
     /// Whether results may carry `structuredContent` (2025-06-18 on).
     fn structured(&self) -> bool {
         self.version
@@ -246,10 +292,8 @@ where
         }
         Ok::<(), std::io::Error>(())
     });
-    let session = Arc::new(Session {
-        version: Mutex::new(None),
-        peer: Arc::new(Peer::new(tx.clone())),
-    });
+    let session = Arc::new(Session::default());
+    let peer = session.peer(tx.clone());
     let mut lines = BufReader::new(reader).lines();
     let mut tasks = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
@@ -278,7 +322,7 @@ where
         };
         let Some(method) = obj.get("method").and_then(Value::as_str).map(str::to_owned) else {
             // A response to a request of ours.
-            session.peer.answered(obj);
+            session.answered(obj);
             continue;
         };
         let Some(id) = obj.get("id").cloned() else {
@@ -286,31 +330,44 @@ where
             continue;
         };
         let params = obj.get("params").cloned().unwrap_or(Value::Null);
-        let (server, session, tx) = (server.clone(), session.clone(), tx.clone());
+        let (server, session, peer) = (server.clone(), session.clone(), peer.clone());
         tasks.spawn(async move {
-            let line = match handle(&server, &session, &method, params).await {
-                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
-                Err(e) => error_response(&id, &e),
-            };
-            let _ = tx.send(line);
+            let line = respond(&server, &session, &peer, &id, &method, params).await;
+            let _ = peer.tx.send(line);
         });
         while tasks.try_join_next().is_some() {}
     }
     while tasks.join_next().await.is_some() {}
-    // The session's client holds a sender too: the writer ends once every
-    // sender is gone.
-    drop(session);
+    // The peer holds a sender too: the writer ends once every sender is
+    // gone.
+    drop(peer);
     drop(tx);
     writer_task.await.map_err(std::io::Error::other)?
 }
 
-fn error_response(id: &Value, e: &RpcError) -> String {
+/// Handles one request; the whole response message, as text.
+pub(crate) async fn respond(
+    server: &McpServer,
+    session: &Session,
+    peer: &Arc<Peer>,
+    id: &Value,
+    method: &str,
+    params: Value,
+) -> String {
+    match handle(server, session, peer, method, params).await {
+        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+        Err(e) => error_response(id, &e),
+    }
+}
+
+pub(crate) fn error_response(id: &Value, e: &RpcError) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": e.code, "message": e.message}}).to_string()
 }
 
 async fn handle(
     server: &McpServer,
     session: &Session,
+    peer: &Arc<Peer>,
     method: &str,
     params: Value,
 ) -> Result<Value, RpcError> {
@@ -331,7 +388,7 @@ async fn handle(
                 .version
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
-            session.peer.learn(params_obj);
+            session.client.learn(params_obj);
             tracing::info!(protocol = version, client = ?params_obj.get("clientInfo").and_then(|c| c.get("name")), "mcp session");
             Ok(json!({
                 "protocolVersion": version,
@@ -362,7 +419,7 @@ async fn handle(
                     return Err(RpcError::new(INVALID_PARAMS, "arguments must be an object"));
                 }
             };
-            call_tool(server, session, name, &arguments).await
+            call_tool(server, session, peer, name, &arguments).await
         }
         "resources/list" => Ok(crate::resources::list(server)),
         "resources/templates/list" => Ok(crate::resources::templates()),
@@ -403,12 +460,14 @@ async fn handle(
 async fn call_tool(
     server: &McpServer,
     session: &Session,
+    peer: &Arc<Peer>,
     name: &str,
     arguments: &Value,
 ) -> Result<Value, RpcError> {
     let started = Instant::now();
     let mut call = Call {
-        peer: Some(session.peer.clone()),
+        peer: Some(peer.clone()),
+        session: session.state.clone(),
         ..Call::default()
     };
     let args = Args(arguments.as_object().expect("arguments are an object"));
