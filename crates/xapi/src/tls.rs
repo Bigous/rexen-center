@@ -124,13 +124,34 @@ impl TrustStore {
 /// tunnel (`CONNECT /console`), which may go to a pool member rather than the
 /// server the user connected to.
 pub fn pinned_client_config(accepted: Vec<Fingerprint>) -> crate::Result<rustls::ClientConfig> {
+    Ok(pinned_client_config_reporting(accepted)?.0)
+}
+
+/// Like [`pinned_client_config`], with a handle that tells which certificate
+/// was refused, for clients that ask the user about it and try again.
+pub fn pinned_client_config_reporting(
+    accepted: Vec<Fingerprint>,
+) -> crate::Result<(rustls::ClientConfig, RejectedCertificate)> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = Arc::new(PinnedVerifier::accepting(accepted, &provider));
-    Ok(rustls::ClientConfig::builder_with_provider(provider)
+    let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth())
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    Ok((config, RejectedCertificate(verifier)))
+}
+
+/// Tells the last certificate that a client configuration refused (see
+/// [`pinned_client_config_reporting`]).
+#[derive(Debug, Clone)]
+pub struct RejectedCertificate(Arc<PinnedVerifier>);
+
+impl RejectedCertificate {
+    /// Takes the fingerprint of the last refused certificate, if any.
+    pub fn take(&self) -> Option<Fingerprint> {
+        self.0.take_rejected()
+    }
 }
 
 /// rustls verifier that accepts exactly the certificates pinned for one host.
