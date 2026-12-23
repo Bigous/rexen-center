@@ -18,6 +18,9 @@ keyring = { workspace = true }
 quick-xml = { workspace = true }
 ring = { workspace = true }
 roxmltree = { workspace = true }
+# zstd clusters of qcow2 images: a decoder in Rust, without its checksum
+# feature (qcow2 does not use it).
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

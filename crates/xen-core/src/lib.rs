@@ -36,6 +36,9 @@
 //! * [`xva`]: XVA files (the streaming verifier, `ova.xml`, `.gz`) and the
 //!   import and export wizards' rules; [`xva_run`]: how an export or an
 //!   import runs, call for call as the original's actions.
+//! * [`disk`]: readers of the disks of other hypervisors (VMDK, VHDX,
+//!   qcow2) and [`disk::vhd_stream`]: the dynamic VHD made of one while it
+//!   is uploaded.
 //! * [`migrate`]: the Migrate, Move and Copy VM wizard (destinations,
 //!   storage and network mappings, the feasibility checks);
 //!   [`migrate_run`]: `VM.migrate_send` across pools or with storage
@@ -80,6 +83,7 @@ pub mod console;
 pub mod consoles;
 pub mod devices;
 pub mod devices_run;
+pub mod disk;
 pub mod disk_image;
 pub mod dr;
 pub mod dr_run;
