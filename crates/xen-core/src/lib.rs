@@ -40,6 +40,7 @@
 //!   qcow2) and [`disk::vhd_stream`]: the dynamic VHD made of one while it
 //!   is uploaded; [`disk_upload`]: sending a disk to a new VDI.
 //!   [`guest_os`]: the template closest to another hypervisor's guest.
+//! * [`vmware_run`]: importing VMs from an ESXi host or a vCenter.
 //! * [`migrate`]: the Migrate, Move and Copy VM wizard (destinations,
 //!   storage and network mappings, the feasibility checks);
 //!   [`migrate_run`]: `VM.migrate_send` across pools or with storage
@@ -135,6 +136,7 @@ pub mod vapp;
 pub mod vapp_run;
 pub mod vmss;
 pub mod vmss_run;
+pub mod vmware_run;
 pub mod xva;
 pub mod xva_run;
 
@@ -157,3 +159,4 @@ pub use rbac::{RbacCheck, SessionRbac};
 pub use secrets::{KeyringSecretStore, MemorySecretStore, SecretStore};
 pub use settings::{ConfigLocation, ConfigPaths, Preferences, SavedServer, Settings, ThemeSetting};
 pub use store::Store;
+pub use vmware_import;

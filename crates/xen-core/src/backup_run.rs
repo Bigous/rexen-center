@@ -265,7 +265,7 @@ pub(crate) async fn run(
     }
 }
 
-fn begin_cancellable(shared: &Shared, op: OperationId) -> Arc<CancelFlag> {
+pub(crate) fn begin_cancellable(shared: &Shared, op: OperationId) -> Arc<CancelFlag> {
     let cancel = Arc::new(CancelFlag::default());
     shared.register_transfer(
         op,
@@ -1749,8 +1749,8 @@ async fn restore_xva(
     Ok(vm)
 }
 
-/// Destroys what a restore made.
-async fn undo(
+/// Destroys what a restore or an import made.
+pub(crate) async fn undo(
     shared: &Shared,
     op: OperationId,
     s: &Session,
@@ -1764,11 +1764,11 @@ async fn undo(
     if let Some(vm) = vm
         && let Err(e) = destroy_with_disks(shared, s, vm).await
     {
-        tracing::warn!(error = %e, "a half-restored VM could not be destroyed");
+        tracing::warn!(error = %e, "a half-made VM could not be destroyed");
     }
     for vdi in disks {
         if let Err(e) = retry(shared, || xapi::vdi::destroy(s, vdi)).await {
-            tracing::warn!(error = %e, "a half-restored disk could not be destroyed");
+            tracing::warn!(error = %e, "a half-made disk could not be destroyed");
         }
     }
 }

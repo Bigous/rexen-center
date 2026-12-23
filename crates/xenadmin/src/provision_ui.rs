@@ -145,6 +145,8 @@ pub enum DialogRequest {
     /// Restore from Backup..., to this server or the pool
     /// ([`crate::backup_ui`]).
     RestoreFromBackup(Option<Ref<Host>>),
+    /// Import from VMware, to this server.
+    ImportFromVmware(Option<Ref<Host>>),
     /// Balance Load... of a pool ([`crate::balance_ui`]).
     BalanceLoad,
     /// Manage vTPMs... (`VtpmManagementDialog`, F14a).
@@ -742,6 +744,7 @@ impl ProvisionUi {
             | DialogRequest::InstallUpdates
             | DialogRequest::BalanceLoad
             | DialogRequest::RestoreFromBackup(_)
+            | DialogRequest::ImportFromVmware(_)
             | DialogRequest::ManageVtpm(_)
             | DialogRequest::MemorySettings(_) => {
                 return;

@@ -574,6 +574,8 @@ pub enum ActionRequest {
         vm_name: String,
         sr: Ref<Sr>,
     },
+    /// Import from VMware ([`crate::vmware_run`]).
+    ImportVmware(Box<crate::vmware_run::VmwareImport>),
     /// Forget the rolling update recorded on the pool, putting back what
     /// it changed (`restore_ha`: turn HA on again too).
     DiscardRollingUpdate {
@@ -1124,6 +1126,11 @@ impl ActionRequest {
         }
         let own: &[&str] = match self {
             Self::RunBackup(_) | Self::RestoreBackup(_) | Self::TestBackup { .. } => &[],
+            Self::ImportVmware(spec) => {
+                let mut m = spec.rbac_methods();
+                m.extend(TASK);
+                return m;
+            }
             Self::DismissAlerts { .. } => return vec!["message.destroy"],
             Self::InstallUpdates(spec) => {
                 let mut m = crate::host_updates::rbac_methods(spec.mode);

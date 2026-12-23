@@ -94,6 +94,8 @@ mod vapp_strings;
 mod vapp_ui;
 mod vmss_strings;
 mod vmss_ui;
+mod vmware_strings;
+mod vmware_ui;
 mod window_frame;
 mod xva_strings;
 mod xva_ui;

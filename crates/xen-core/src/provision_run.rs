@@ -163,6 +163,7 @@ pub(crate) async fn run(
         | ActionRequest::Balance { .. }
         | ActionRequest::RunBackup(_)
         | ActionRequest::RestoreBackup(_)
+        | ActionRequest::ImportVmware(_)
         | ActionRequest::TestBackup { .. }
         | ActionRequest::Device(_)
         | ActionRequest::DismissAlerts { .. }

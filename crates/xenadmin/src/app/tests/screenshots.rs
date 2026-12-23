@@ -1160,3 +1160,64 @@ fn backup_screenshots() {
         press(&mut h, s.button_close);
     }
 }
+
+/// Import from VMware's screenshots, light and dark: the certificate, the
+/// list of VMs, the options, the summary, the question after a failure and
+/// the results. Run as [`readme_screenshots`], with `vmware_screenshots` as
+/// the filter.
+#[test]
+#[ignore = "writes screenshots to REXEN_SCREENSHOTS_DIR (mock server only)"]
+fn vmware_screenshots() {
+    use super::vmware::{add_windows_template, log_in, to_summary, wizard};
+    use crate::vmware_strings::vmware_strings;
+    use vmware_import::mock::{MockInventory, MockVsphere};
+
+    let dir =
+        PathBuf::from(std::env::var("REXEN_SCREENSHOTS_DIR").expect("set REXEN_SCREENSHOTS_DIR"));
+    std::fs::create_dir_all(&dir).expect("the screenshot folder");
+    let runtime = runtime();
+    let (s, n) = (vmware_strings(), crate::net_strings::net_strings());
+    for (theme, suffix) in [(ThemeSetting::Light, "light"), (ThemeSetting::Dark, "dark")] {
+        let server = runtime.block_on(MockServer::start(false));
+        add_windows_template(&server);
+        server.set_task_timing(1, Duration::from_millis(10));
+        let vsphere = runtime.block_on(MockVsphere::start(MockInventory::vcenter_lab()));
+        let mut h = screenshot_harness(&runtime);
+        connect_through_dialog(&mut h, &server.address(), xapi_mock::PASSWORD);
+        step_until(&mut h, "tree", |h| shows(h, "Lab Pool"));
+        set_theme(&mut h, theme);
+        let mut shot = |h: &mut Harness<'_, XenAdminApp>, name: &str| {
+            shoot(h, &dir, &format!("vmware-{name}-{suffix}.png"));
+        };
+        log_in(&mut h, &vsphere, |h| shot(h, "source"));
+        wizard(&mut h).ticked = {
+            let source = wizard(&mut h).source.clone().unwrap();
+            let vms = source.inventory().vms.iter();
+            vms.filter(|v| ["accounting", "db"].contains(&v.name.as_str()))
+                .map(|v| v.moref.clone())
+                .collect()
+        };
+        settle(&mut h);
+        shot(&mut h, "vms");
+        wizard(&mut h).ticked.clear();
+        to_summary(&mut h, &["accounting", "web"]);
+        shot(&mut h, "summary");
+        for page in ["options", "network", "storage"] {
+            press(&mut h, n.previous);
+            shot(&mut h, page);
+        }
+        for _ in 0..3 {
+            press(&mut h, n.next);
+        }
+        server.fail_method("VTPM.create", Some(("INTERNAL_ERROR", &["no vTPM"])));
+        press(&mut h, s.import);
+        step_until(&mut h, "the question", |h| shows(h, s.question_yes));
+        settle(&mut h);
+        shot(&mut h, "question");
+        press(&mut h, s.question_yes);
+        step_until(&mut h, "the end", |h| shows(h, s.results_title));
+        settle(&mut h);
+        shot(&mut h, "results");
+        press(&mut h, s.close);
+    }
+}

@@ -7,9 +7,10 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use common::{first, harness, wait_until};
+use vmware_import::mock::{MockInventory, MockVsphere};
 use xapi::Ref;
 use xapi_mock::MockServer;
-use xen_core::{Command, Notification, VmAction};
+use xen_core::{Command, Notification, VmAction, vmware_run};
 
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -157,6 +158,61 @@ async fn logs_never_contain_passwords_or_session_refs() {
         backup.status
     );
     std::fs::remove_dir_all(&to).unwrap();
+    // An import from VMware: its password goes in a SOAP call, its session
+    // cookie in every request.
+    let vsphere = MockVsphere::start(MockInventory::esxi_lab()).await;
+    let (handle, link) = vmware_run::pair();
+    h.backend.send(Command::ConnectVmware {
+        target: vmware_run::SourceTarget::Login {
+            address: vsphere.address(),
+            username: vmware_import::mock::USERNAME.into(),
+            password: vmware_import::mock::PASSWORD.into(),
+            trust: Some(vsphere.fingerprint()),
+        },
+        link,
+    });
+    wait_until("the VMs of VMware", || {
+        matches!(handle.state(), vmware_run::SourceState::Ready(_))
+    })
+    .await;
+    let vmware_run::SourceState::Ready(source) = handle.state() else {
+        unreachable!()
+    };
+    let web = source.inventory().vms.iter().find(|v| v.name == "web");
+    let web = web.unwrap().clone();
+    let request = vmware_run::VmwareImport {
+        vms: vec![vmware_run::VmSpec {
+            moref: web.moref.clone(),
+            srs: vec![(web.disks[0].key, Ref::new("OpaqueRef:sr-nfs"))],
+            boot: vmware_run::boot_mode_of(&web),
+            template: None,
+        }],
+        source,
+        networks: Vec::new(),
+        keep_macs: true,
+        affinity: None,
+        start: false,
+        at_once: 1,
+        control: vmware_run::Control::new([web.name.clone()]),
+    };
+    h.backend.send(Command::Action {
+        connection: conn,
+        request: xen_core::ActionRequest::ImportVmware(Box::new(request)),
+    });
+    let is_import = |o: &xen_core::Operation| {
+        matches!(o.kind, xen_core::OperationKind::ImportVmware { .. }) && !o.is_running()
+    };
+    let state = h
+        .wait_for("import ended", |s| {
+            s.operations.iter().any(|o| is_import(o))
+        })
+        .await;
+    let import = state.operations.iter().find(|o| is_import(o)).unwrap();
+    assert!(
+        matches!(import.status, xen_core::OperationStatus::Succeeded),
+        "{:?}",
+        import.status
+    );
     // Re-login after a forgotten session and after a restart.
     server.invalidate_sessions();
     wait_until("re-login", || {
@@ -198,6 +254,15 @@ async fn logs_never_contain_passwords_or_session_refs() {
         !log.contains("vm-power-admin-password"),
         "elevated password in the log"
     );
+    assert!(
+        !log.contains(vmware_import::mock::PASSWORD),
+        "vSphere password in the log"
+    );
+    let cookies = vsphere.session_cookies();
+    assert!(!cookies.is_empty());
+    for cookie in cookies {
+        assert!(!log.contains(&cookie), "vSphere session in the log");
+    }
     let leaks: Vec<&str> = log
         .lines()
         .filter(|l| l.contains("mock-session-"))

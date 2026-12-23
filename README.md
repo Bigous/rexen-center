@@ -65,6 +65,9 @@
 - 💾 **Backups**: scheduled full or incremental VM backups to a folder or a mounted
   share, kept for as long as you say, checked, test-restored and restored from the
   window or by `rexencenter --backup`.
+- 📦 **Coming from VMware**: copies powered-off VMs from an ESXi host or a vCenter
+  straight into a pool, and imports VMDK, VHDX and qcow2 disks, alone or in an
+  OVF/OVA package. No appliance and no converter needed.
 - 🤖 **MCP server** (`rexencenter --mcp`): let an AI assistant read your pools and,
   only for the VMs you allow, operate them: lifecycle, snapshots, memory, disks,
   interfaces, migration, new VMs. It can say what it would do first (dry run) and
@@ -762,7 +765,7 @@ update. The MCP server never checks or installs updates.
   Xen settings) and the SHA-256 manifest `<name>.mf`. An OVA is written in
   one pass (descriptor, disks, manifest last). The Import wizard takes an
   `.ovf`, `.ova` (`.ova.gz` uncompressed first) or a disk image (`.vhd`,
-  `.img`/`.raw`, `.iso`): a package shows its EULAs, the location, the
+  `.vmdk`, `.vhdx`, `.qcow2`/`.qcow`, `.img`/`.raw`, `.iso`): a package shows its EULAs, the location, the
   RBAC page, Storage (one SR for all disks, or one per disk), Networking,
   **Security** (verify the manifest, or the signature against the
   certificate's key) and the summary; an image shows VM Definition (name,
@@ -770,11 +773,42 @@ update. The MCP server never checks or installs updates.
   (BIOS, UEFI, UEFI Secure Boot). The import checks the package first,
   then makes each VM with `VM.create`, its interfaces, an empty DVD drive
   and each disk (`VDI.create`, `PUT /import_raw_vdi`: a dynamic VHD as
-  VHD, a fixed VHD, raw image or ISO as raw bytes, `VBD.create`). VMDK,
-  VHDX, qcow2 and WIM disks are refused with a clear word: nothing is
-  converted. A cancelled or failed export leaves no file, a cancelled or
+  VHD, a fixed VHD, raw image or ISO as raw bytes, `VBD.create`). A
+  cancelled or failed export leaves no file, a cancelled or
   failed import no VM or disk. An imported package becomes a **vApp**
   named after it, its VMs with the package's start order and delays;
+- **VMDK, VHDX and qcow2 disks**, alone or in an OVF/OVA package, are
+  converted while they upload, by the console itself and without a file in
+  between: the disk is sent as a dynamic VHD made on the fly, so what is not
+  allocated or is all zeros is not sent (a disk above 2040 GiB goes as raw
+  bytes). Read are VMDK (sparse, stream-optimized as in an OVA, flat, and
+  split in several files, whose extents are looked for next to the
+  descriptor), VHDX (fixed and dynamic) and qcow2 (versions 2 and 3, zlib
+  and zstd). A snapshot or any disk with a parent, an encrypted disk, a VHDX
+  that was not closed cleanly and WIM files are refused with the reason. The
+  summary shows the source format, the virtual size and the size of the
+  data. A package exported by vSphere keeps its firmware (UEFI, Secure
+  Boot), cores per socket, network adapters and disk order, and takes the
+  platform settings of the template nearest to its guest system;
+- **Import from VMware...** (File menu, and the context menus of servers and
+  pools) copies VMs from an ESXi host or a vCenter, vSphere 6.7 to 8, into a
+  pool. The certificate is confirmed by its SHA-256 fingerprint before the
+  password is sent, and remembered; the password is not saved. The wizard
+  lists the VMs by datacenter and cluster, with a search box, and greys the
+  ones it cannot import with the reason: only VMs that are **powered off and
+  have no snapshots** come over, and none with raw, independent, shared or
+  encrypted disks, or on vSAN or vVols datastores. Then the home server or
+  pool, the storage (one SR, or one per disk), the network of each port
+  group, **Keep the MAC addresses**, and per VM the boot mode and the
+  template of its platform settings; how many VMs at once, and whether to
+  start them. The disks are read over HTTPS from the datastore through this
+  computer, with nothing written to its disk; a thin disk is read at its
+  full size, but its zeros are not sent on. A VM that fails or is cancelled
+  leaves nothing on the pool, and after the first failure the wizard asks
+  whether to go on with the rest. A VM that had a vTPM gets an empty one:
+  what the original holds cannot be copied. The last page says what to do in
+  each guest. **Nothing is changed on the VMware side**: the client can only
+  list and read;
 - **Migrate, Move and Copy VM** (the original's `CrossPoolMigrateWizard`):
   "Migrate VM wizard..." at the end of the Migrate to Server submenu, Move
   VM... (Migrate VM... for a suspended VM) and Copy VM... / Copy... of a
@@ -930,8 +964,9 @@ a pool, Users on a pool or a live standalone server). Editing from the tabs
 also a VM's own HA page) and custom graphs (New/Edit Graph) are not ported
 yet (Remote Desktop runs in the platform's own client, not embedded). The OVF wizards leave out signing a package (it
 needs a `.pfx` reader), the OS Fixup page (its ISO is not shipped), the
-LUN-per-VDI page, URL sources and disk conversion (no external
-converter). The New VM wizard leaves out the pages the
+LUN-per-VDI page and URL sources. Import from VMware does not copy running
+VMs or snapshots, and does not change anything inside the guests (drivers,
+VMware Tools). The New VM wizard leaves out the pages the
 original shows only for Citrix features (vGPU, cloud-config, LUN per VDI,
 copying BIOS strings).
 
@@ -1853,8 +1888,20 @@ end to end:
   link, a full disk and a file that ends early leaving no file, VM or
   disk; a corrupt manifest, a changed disk, an unlisted file and a bad
   signature found before anything is made; a signed package accepted; a
-  VMDK refused; in the window: the Export wizard's OVF pages, the Import
+  VMDK, a VHDX and a qcow2 imported with the source's content, and a package
+  as vSphere writes them; in the window: the Export wizard's OVF pages, the Import
   wizard on that OVA and on a disk image, and the formats it refuses;
+- the disk formats (`crates/xen-core/src/disk`), against small images made
+  with `qemu-img` and by a script (`tests/fixtures/disks/README.md`), each
+  with the SHA-256 of its content; random allocation patterns written and
+  read back; damaged and truncated files, which must fail with a message;
+- Import from VMware (`crates/vmware-import/tests`,
+  `crates/xen-core/tests/vmware.rs` and `crates/xenadmin/src/app/tests/vmware.rs`
+  in the window) from a mock vSphere server (`vmware_import::mock`, feature
+  `testing`) into the mock pool: the certificate, a wrong password, the VMs
+  that cannot be imported, two VMs with their disks' content, a failure and
+  the question after it, cancelling, a VM started meanwhile, a link that
+  breaks, and that every session is logged out and no call changes anything;
 - migrations and vApps against two mock pools (`xapi_mock::migrate`:
   `host.migrate_receive`, `VM.assert_can_migrate` and `VM.migrate_send`
   between mock servers in one process; `xapi_mock::appliance`: vApps that
@@ -2238,6 +2285,7 @@ same directory explains how to rebuild it with opam.
 | `crates/xen-rrd` | XAPI performance data: the `rrd_updates`, `host_rrds` and `vm_rrds` client (JSON or XML, the session reference kept out of logs and errors), their parsers, and the four archives the graphs draw from. |
 | `crates/xen-vnc` | VNC client for XAPI consoles: the `CONNECT` tunnel, the RFB protocol and decoders, the framebuffer, XT scancodes, and a fake guest console for tests (feature `testing`). Its ZRLE decoder derives from [vnc-rs](https://github.com/HsuJv/vnc-rs) 0.6.1 (MIT, see `crates/xen-vnc/LICENSE-vnc-rs`). |
 | `crates/xen-mcp` | The MCP server (`rexencenter --mcp`): the JSON-RPC handler with its stdio and HTTP transports, the HTTP token, the tools and resources over `xen-core`'s cache and operations, `mcp.toml`, the write rules and the audit log. |
+| `crates/vmware-import` | A small read-only vSphere client for Import from VMware: login, the list of VMs and their devices, why one cannot be imported, datastore files read by ranges over HTTPS with retries, logout; and a mock vSphere server for tests (feature `testing`). |
 | `crates/xen-update` | The updates: the GitHub release check and download (reqwest over rustls, the system's certificate authorities and proxy), semantic version comparison, how the running copy was installed (`method`: a platform-neutral core over a probe of the system), the package for that method and architecture, the SHA-256 check against `SHA256SUMS` and the release key's minisign signature of it (`signature`), the daily throttle and skipped version (`update.toml`), the in-place swap with rollback and the installer hand-over (`apply`), the flow the window drives (`updater`), and a fake release server for tests (feature `testing`). |
 | `crates/xenadmin` | The egui/eframe desktop app, built as the `rexencenter` program; its message catalogue's English export and translation guide are in `locales/`. |
 | `packaging/` | The release package scripts and the icon: SVG sources, the eight concepts, rendered sizes and the renderer (not a crate). |
@@ -2245,7 +2293,7 @@ same directory explains how to rebuild it with opam.
 | `crates/xapi-mock` | Test-only mock XAPI server. |
 | `docs/screenshots/` | The README's screenshots, rendered from the mock server (see "Development and tests"). |
 
-`xapi`, `xen-rrd`, `xen-vnc`, `xen-core`, `xen-mcp` and `xen-update` do not depend on egui. The app runs a tokio runtime on
+`xapi`, `xen-rrd`, `xen-vnc`, `vmware-import`, `xen-core`, `xen-mcp` and `xen-update` do not depend on egui. The app runs a tokio runtime on
 background threads and keeps eframe on the main thread. It sends `Command`s to
 the backend over an mpsc channel and reads an immutable `Arc<AppState>`
 snapshot each frame (every connection, the operation history and the

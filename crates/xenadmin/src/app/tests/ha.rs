@@ -572,7 +572,7 @@ fn users_tab_joins_a_domain_and_manages_users() {
 
 /// Joins the mock to the domain and gives `LAB\alice` the VM Operator
 /// role, outside the window.
-fn domain_with_vm_operator(runtime: &tokio::runtime::Runtime, server: &MockServer) {
+pub(super) fn domain_with_vm_operator(runtime: &tokio::runtime::Runtime, server: &MockServer) {
     let root = raw_login(runtime, server, xapi_mock::USERNAME, xapi_mock::PASSWORD).unwrap();
     let (admin, password) = xapi_mock::AD_ADMIN;
     runtime.block_on(async {

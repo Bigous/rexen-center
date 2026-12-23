@@ -102,6 +102,25 @@ fn guest(id: &str, text: &str) -> Option<(Family, Option<u32>)> {
     }
 }
 
+/// The pool's default templates, by name.
+pub fn default_templates(model: &ConnectionModel) -> Vec<(&Ref<Vm>, &Arc<VmRecord>)> {
+    let mut templates: Vec<_> = model
+        .vms
+        .iter()
+        .filter(|(_, t)| t.is_a_template && t.is_default_template)
+        .collect();
+    templates.sort_by(|a, b| a.1.name_label.cmp(&b.1.name_label));
+    templates
+}
+
+/// Whether a guest known by VMware's identifier and text is a Windows.
+pub fn is_windows(id: &str, text: &str) -> bool {
+    matches!(
+        guest(id, text),
+        Some((Family::Windows | Family::WindowsServer, _))
+    )
+}
+
 /// The default template closest to a guest known by VMware's identifier
 /// and text: of the same family, with the same version, else the next one,
 /// else the one before; without one, the generic Linux template of the
@@ -112,12 +131,7 @@ pub fn closest_template<'a>(
     text: &str,
     uefi: bool,
 ) -> Option<(&'a Ref<Vm>, &'a Arc<VmRecord>)> {
-    let mut templates: Vec<_> = model
-        .vms
-        .iter()
-        .filter(|(_, t)| t.is_a_template && t.is_default_template)
-        .collect();
-    templates.sort_by(|a, b| a.1.name_label.cmp(&b.1.name_label));
+    let templates = default_templates(model);
     let named = |words: &[&str]| {
         templates
             .iter()

@@ -110,6 +110,12 @@ pub enum OperationKind {
     Balance { pool: String, count: usize },
     /// A backup job's run, a restore, a check ([`crate::backup_run`]).
     Backup(BackupKind),
+    /// "Importing {count} VMs from VMware {address} to '{pool}'".
+    ImportVmware {
+        address: String,
+        pool: String,
+        count: usize,
+    },
 }
 
 /// The history entry of a backup operation.
@@ -751,6 +757,16 @@ pub enum OperationStep {
     },
     /// A step of a backup operation.
     Backup(BackupStep),
+    /// Import from VMware: the VMs being copied, with their percentage; how
+    /// many are done.
+    ImportingVmware {
+        current: Vec<(String, u32)>,
+        done: usize,
+        count: usize,
+    },
+    /// Import from VMware: `vm` failed, and the wizard asks whether to go
+    /// on.
+    VmwareQuestion { vm: String },
 }
 
 /// How an operation ended (or that it has not).
@@ -935,6 +951,14 @@ pub fn operation_kind(model: &ConnectionModel, request: &ActionRequest) -> Opera
                 .map(|(_, p)| objects::pool_name(model, p))
                 .unwrap_or_default(),
             count: moves.len(),
+        },
+        ActionRequest::ImportVmware(spec) => OperationKind::ImportVmware {
+            address: spec.source.address().to_owned(),
+            pool: model
+                .pool()
+                .map(|(_, p)| objects::pool_name(model, p))
+                .unwrap_or_default(),
+            count: spec.vms.len(),
         },
         ActionRequest::RunBackup(_)
         | ActionRequest::RestoreBackup(_)
@@ -1638,6 +1662,7 @@ fn request_object(model: &ConnectionModel, request: &ActionRequest) -> Option<Op
         | ActionRequest::RunBackup(_)
         | ActionRequest::RestoreBackup(_)
         | ActionRequest::TestBackup { .. }
+        | ActionRequest::ImportVmware(_)
         | ActionRequest::Org(_) => None,
         ActionRequest::Device(r) => {
             return r.vm().map(|vm| OperationObject::Vm(vm.clone()));
@@ -1788,6 +1813,9 @@ pub(crate) fn start_action_with(
             }
             ActionRequest::Balance { moves } => {
                 crate::balance_run::run(&shared, connection, op, &session, moves).await
+            }
+            ActionRequest::ImportVmware(spec) => {
+                crate::vmware_run::run(&shared, connection, op, &session, spec).await
             }
             request if request.is_backup() => {
                 crate::backup_run::run(&shared, connection, op, &session, request).await

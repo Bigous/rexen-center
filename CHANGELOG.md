@@ -75,6 +75,21 @@ All notable changes to ReXen Center. Versions follow the workspace version in
   snapshot schedule and no job covers. Not in this change: encrypted backups, S3 and other remote
   destinations (mount them), restoring single files, and the contents of
   virtual TPMs.
+- **Import from VMware, and VMDK, VHDX and qcow2 disks**
+  (for [#19](https://github.com/carcamano/rexen-center/issues/19)): the
+  Import wizard refused these disks, so an OVA exported from vSphere could
+  not be imported. It now takes them alone or in an OVF/OVA package and
+  converts them while they upload, without an external converter or a
+  temporary file, and leaves out what is empty. A vSphere package keeps its
+  firmware, Secure Boot, cores per socket, network adapters and disk order.
+  **File > Import from VMware** connects to an ESXi host or a vCenter
+  (vSphere 6.7 to 8), lists its VMs, says why one cannot be imported, and
+  copies the chosen ones into a pool with their networks, MAC addresses and
+  boot modes; a VM that fails leaves nothing behind and the others can go
+  on. It is read-only on the VMware side and takes only VMs that are powered
+  off and have no snapshots. Not in this change: running VMs, snapshots,
+  vSAN and vVols datastores, and changes inside the guests (drivers, VMware
+  Tools).
 
 ## 0.5.0 — 2026-12-13
 

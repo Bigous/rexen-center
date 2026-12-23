@@ -27,6 +27,8 @@ use crate::xva_run::CancelFlag;
 
 /// Of an upload's progress, the part of reading the source first.
 const READING: f64 = 0.3;
+/// Blocks (2 MiB) of a remote disk read at once.
+const REMOTE_BLOCKS: usize = 4;
 /// Raw bytes read at a time from a [`DiskReader`].
 const RAW_STEP: u64 = 1 << 20;
 
@@ -50,8 +52,10 @@ pub(crate) enum DiskData {
         length: u64,
         format: ImageFormat,
     },
-    /// A disk of another hypervisor.
+    /// A disk of another hypervisor, in a local file.
     Reader(Arc<dyn DiskReader>),
+    /// One on a server, where asking takes long: several blocks at once.
+    Remote(Arc<dyn DiskReader>),
 }
 
 /// A disk to make.
@@ -103,7 +107,7 @@ impl Uploader<'_> {
         let held = match &disk.data {
             DiskData::File { format, length, .. } if *format != ImageFormat::Vhd => *length,
             DiskData::File { .. } => 0,
-            DiskData::Reader(r) => r.virtual_size(),
+            DiskData::Reader(r) | DiskData::Remote(r) => r.virtual_size(),
         };
         let size = round_up_mib(disk.size.max(held));
         report(UploadEvent::Preparing);
@@ -165,7 +169,7 @@ impl Uploader<'_> {
                     from: 0.0,
                 })
             }
-            DiskData::Reader(reader) => {
+            DiskData::Reader(reader) | DiskData::Remote(reader) => {
                 report(UploadEvent::Reading);
                 let total = reader.virtual_size().max(1) as f64;
                 let looked = {
@@ -177,7 +181,10 @@ impl Uploader<'_> {
                 let options = VhdOptions {
                     scan_zeros: true,
                     uuid: random_uuid(),
-                    at_once: 1,
+                    at_once: match disk.data {
+                        DiskData::Remote(_) => REMOTE_BLOCKS,
+                        _ => 1,
+                    },
                 };
                 let planned = tokio::select! {
                     p = VhdPlan::new(&**reader, options, &looked) => p,
@@ -281,6 +288,9 @@ impl Uploader<'_> {
             // The source failed, not the server.
             (Err(xapi::Error::Io(e)), _) => Err(match disk_error_of(&e) {
                 Some(d) => TaskOutcome::Failed(disk_failure(&disk.file, d)),
+                None if !matches!(disk.data, DiskData::File { .. }) => {
+                    TaskOutcome::Failed(disk_failure(&disk.file, &DiskError::Io(e)))
+                }
                 None => client_error(errors::OVF_FILE_ERROR, &[&disk.file, &e.to_string()]),
             }),
             (Err(_), TaskOutcome::Failed(server)) => Err(TaskOutcome::Failed(server)),

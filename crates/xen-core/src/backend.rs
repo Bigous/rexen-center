@@ -190,6 +190,12 @@ pub enum Command {
         connection: ConnectionId,
         link: crate::health_run::HealthLink,
     },
+    /// Log in to a vSphere server and list its VMs, for the
+    /// [`SourceHandle`](crate::vmware_run::SourceHandle) paired with `link`.
+    ConnectVmware {
+        target: crate::vmware_run::SourceTarget,
+        link: crate::vmware_run::SourceLink,
+    },
     /// Options > Health: the thresholds and which checks run.
     SetHealthOptions(Box<crate::health::HealthSettings>),
     /// Hide a check's findings on one object, or show them again.
@@ -633,6 +639,7 @@ impl BackendHandle {
             commands: commands.downgrade(),
             credentials: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            vmware: crate::vmware_run::OpenSources::default(),
             transfers: Mutex::new(HashMap::new()),
             options,
         });
@@ -717,6 +724,8 @@ pub(crate) struct Shared {
     sessions: Mutex<HashMap<ConnectionId, SessionSlot>>,
     /// The XVA transfers running: their cancel buttons and wizard ends.
     transfers: Mutex<HashMap<OperationId, crate::xva_run::TransferControl>>,
+    /// The vSphere servers logged in to.
+    pub(crate) vmware: crate::vmware_run::OpenSources,
     pub(crate) options: BackendOptions,
 }
 
@@ -1286,6 +1295,9 @@ async fn run(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>
                 }
                 None => tracing::debug!("load watch ignored: no such connection"),
             },
+            Command::ConnectVmware { target, link } => {
+                tokio::spawn(crate::vmware_run::connect(shared.clone(), target, link));
+            }
             Command::SetHealthOptions(edited) => {
                 let settings = shared
                     .store()
@@ -1373,13 +1385,13 @@ async fn run(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>
                 shared.publish_settings(settings);
             }
             Command::Shutdown { done } => {
-                close_all(&mut active).await;
+                tokio::join!(close_all(&mut active), shared.close_vmware());
                 let _ = done.send(());
                 return;
             }
         }
     }
-    close_all(&mut active).await;
+    tokio::join!(close_all(&mut active), shared.close_vmware());
 }
 
 async fn close_all(active: &mut HashMap<ConnectionId, ActiveConnection>) {

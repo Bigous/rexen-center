@@ -134,6 +134,7 @@ pub(crate) enum MenuCommand {
     ExportInventory,
     Backups,
     RestoreFromBackup,
+    ImportFromVmware,
     Cut,
     Copy,
     Paste,
@@ -293,6 +294,7 @@ pub struct XenAdminApp {
     inventory: crate::inventory_ui::InventoryUi,
     /// Backup jobs, and restoring from their files.
     backup: crate::backup_ui::BackupUi,
+    vmware: crate::vmware_ui::VmwareUi,
     /// The approval of an assistant's changes (the MCP server asks).
     mcp: crate::mcp_ui::McpApprovalUi,
 }
@@ -365,6 +367,7 @@ impl XenAdminApp {
             balance: crate::balance_ui::BalanceUi::default(),
             inventory: crate::inventory_ui::InventoryUi::default(),
             backup: crate::backup_ui::BackupUi::default(),
+            vmware: crate::vmware_ui::VmwareUi::default(),
             org: crate::org_ui::OrgUi::default(),
             dev: crate::dev_ui::DevUi::default(),
             last_selection: None,
@@ -933,6 +936,16 @@ impl XenAdminApp {
                 ui.close();
             }
             if ui
+                .add_enabled(
+                    any_connected,
+                    Button::new(crate::vmware_strings::vmware_strings().menu),
+                )
+                .clicked()
+            {
+                self.vmware.open(self.home_server(state));
+                ui.close();
+            }
+            if ui
                 .button(crate::backup_strings::backup_strings().menu_restore)
                 .clicked()
             {
@@ -1112,6 +1125,11 @@ impl XenAdminApp {
                     crate::xva_strings::xva_strings().menu_import,
                     any_connected,
                     MenuCommand::Import,
+                ),
+                Item::command(
+                    crate::vmware_strings::vmware_strings().menu,
+                    any_connected,
+                    MenuCommand::ImportFromVmware,
                 ),
                 Item::command(
                     crate::backup_strings::backup_strings().menu_restore,
@@ -1376,6 +1394,7 @@ impl XenAdminApp {
             MenuCommand::Import => self.open_import(state),
             MenuCommand::ExportInventory => self.inventory.open(),
             MenuCommand::Backups => self.backup.open_manage(),
+            MenuCommand::ImportFromVmware => self.vmware.open(self.home_server(state)),
             MenuCommand::RestoreFromBackup => self.backup.open_restore(self.home_server(state)),
             // egui turns these into the Cut, Copy and Paste events of the
             // next frame, as for the keys.
@@ -2992,6 +3011,8 @@ impl eframe::App for XenAdminApp {
                     self.balance.open(&state, conn, &self.backend);
                 } else if let DialogRequest::RestoreFromBackup(host) = request {
                     self.backup.open_restore(Some((conn.id, host)));
+                } else if let DialogRequest::ImportFromVmware(host) = request {
+                    self.vmware.open(Some((conn.id, host)));
                 } else if crate::migrate_ui::takes(conn, &request) {
                     self.migrate.open(conn, request);
                 } else if request.is_device() {
@@ -3076,6 +3097,8 @@ impl eframe::App for XenAdminApp {
         self.backup
             .windows(&ctx, &state, &mut self.ops, &self.backend);
         self.errors.append(&mut self.backup.errors);
+        self.vmware
+            .windows(&ctx, &state, &mut self.ops, &self.backend);
         self.health_requests();
         self.dev.windows(&ctx, &state, &mut self.ops, &self.backend);
         self.errors.append(&mut self.dev.errors);
@@ -3307,6 +3330,7 @@ mod tests {
     // (`app/tests/vmss_dr_real.rs`).
     mod vmss_dr;
     mod vmss_dr_real;
+    mod vmware;
     // F13: views, search, folders, tags, custom fields, drag and drop.
     mod org;
     mod org_real;

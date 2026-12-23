@@ -333,6 +333,114 @@ fn finding_text(f: &Finding) -> String {
     }
 }
 
+/// Where the disks go: all on `sr`, or each of `rows` (a label and its
+/// choice) on its own.
+pub(crate) fn storage_choice<'a>(
+    ui: &mut Ui,
+    conn: &ConnectionView,
+    host: Option<&Ref<Host>>,
+    id: &str,
+    all_on_one: &mut bool,
+    sr: &mut Option<Ref<Sr>>,
+    rows: impl Iterator<Item = (String, &'a mut Option<Ref<Sr>>)>,
+) {
+    let o = ovf_strings();
+    let x = xva_strings();
+    let srs = rules::import_srs(&conn.model, host);
+    let label = |r: &Ref<Sr>| {
+        conn.model
+            .srs
+            .get(r)
+            .map(|s| {
+                fill(
+                    "{name} ({free})",
+                    &[
+                        ("name", &s.name_label),
+                        (
+                            "free",
+                            &fill(
+                                x.sr_size_free,
+                                &[
+                                    (
+                                        "free",
+                                        &xen_core::format::disk_size(ovf_rules::sr_free(s) as i64),
+                                    ),
+                                    ("size", &xen_core::format::disk_size(s.physical_size)),
+                                ],
+                            ),
+                        ),
+                    ],
+                )
+            })
+            .unwrap_or_default()
+    };
+    if srs.is_empty() {
+        ui.label(RichText::new(x.no_srs).italics());
+    }
+    ui.radio_value(all_on_one, true, o.all_on_one);
+    ui.add_enabled_ui(*all_on_one, |ui| {
+        ComboBox::from_id_salt((id, "sr-all"))
+            .selected_text(sr.as_ref().map(label).unwrap_or_default())
+            .width(420.0)
+            .show_ui(ui, |ui| {
+                for (r, _) in &srs {
+                    ui.selectable_value(sr, Some((*r).clone()), label(r));
+                }
+            });
+    });
+    ui.radio_value(all_on_one, false, o.each_on_own);
+    ui.add_enabled_ui(!*all_on_one, |ui| {
+        Grid::new((id, "disks"))
+            .num_columns(2)
+            .striped(true)
+            .spacing([14.0, 4.0])
+            .show(ui, |ui| {
+                ui.strong(o.col_vm_disk);
+                ui.strong(o.col_target_sr);
+                ui.end_row();
+                for (i, (row, sr)) in rows.enumerate() {
+                    ui.label(row);
+                    ComboBox::from_id_salt((id, i))
+                        .selected_text(sr.as_ref().map(label).unwrap_or_default())
+                        .width(320.0)
+                        .show_ui(ui, |ui| {
+                            for (r, _) in &srs {
+                                ui.selectable_value(sr, Some((*r).clone()), label(r));
+                            }
+                        });
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+/// What to say when an SR has no room for the disks put on it: each its SR,
+/// size and name.
+pub(crate) fn storage_shortage(
+    conn: &ConnectionView,
+    disks: impl Iterator<Item = (Ref<Sr>, u64, String)>,
+) -> Option<String> {
+    let mut need: std::collections::HashMap<Ref<Sr>, u64> = std::collections::HashMap::new();
+    for (sr, size, label) in disks {
+        let n = need.entry(sr.clone()).or_default();
+        *n += size;
+        if let Some(rec) = conn.model.srs.get(&sr)
+            && rec.physical_size > 0
+            && *n > ovf_rules::sr_free(rec)
+        {
+            return Some(fill(
+                ovf_strings().sr_too_small,
+                &[
+                    ("sr", &rec.name_label),
+                    ("size", &xen_core::format::disk_size(size as i64)),
+                    ("disk", &label),
+                ],
+            ));
+        }
+    }
+    None
+}
+
 impl OvfImportWizard {
     fn new(source: Source, path: &str, target: Option<(ConnectionId, Option<Ref<Host>>)>) -> Self {
         Self {
@@ -576,31 +684,11 @@ impl OvfImportWizard {
 
     /// Each SR has room for the disks put on it.
     fn storage_error(&self, conn: &ConnectionView) -> Option<String> {
-        let mut need: std::collections::HashMap<Ref<Sr>, u64> = std::collections::HashMap::new();
-        for (row, sr) in &self.disks {
-            let sr = if self.all_on_one {
-                self.sr.clone()
-            } else {
-                sr.clone()
-            };
-            let Some(sr) = sr else { continue };
-            let n = need.entry(sr.clone()).or_default();
-            *n += row.size;
-            if let Some(rec) = conn.model.srs.get(&sr)
-                && rec.physical_size > 0
-                && *n > ovf_rules::sr_free(rec)
-            {
-                return Some(fill(
-                    ovf_strings().sr_too_small,
-                    &[
-                        ("sr", &rec.name_label),
-                        ("size", &xen_core::format::disk_size(row.size as i64)),
-                        ("disk", &row.label),
-                    ],
-                ));
-            }
-        }
-        None
+        let disks = self.disks.iter().filter_map(|(row, sr)| {
+            let sr = if self.all_on_one { &self.sr } else { sr };
+            Some((sr.clone()?, row.size, row.label.clone()))
+        });
+        storage_shortage(conn, disks)
     }
 
     fn page_ok(&self, state: &AppState, conn: Option<&ConnectionView>) -> bool {
@@ -735,79 +823,23 @@ impl OvfImportWizard {
 
     fn storage_page(&mut self, ui: &mut Ui, conn: &ConnectionView) {
         let o = ovf_strings();
-        let x = xva_strings();
         ui.heading(o.page_storage_title);
         ui.label(o.storage_intro);
         ui.add_space(6.0);
         let host = self.target.as_ref().and_then(|(_, h)| h.clone());
-        let srs = rules::import_srs(&conn.model, host.as_ref());
-        let label = |r: &Ref<Sr>| {
-            conn.model
-                .srs
-                .get(r)
-                .map(|s| {
-                    fill(
-                        "{name} ({free})",
-                        &[
-                            ("name", &s.name_label),
-                            (
-                                "free",
-                                &fill(
-                                    x.sr_size_free,
-                                    &[
-                                        (
-                                            "free",
-                                            &xen_core::format::disk_size(
-                                                ovf_rules::sr_free(s) as i64
-                                            ),
-                                        ),
-                                        ("size", &xen_core::format::disk_size(s.physical_size)),
-                                    ],
-                                ),
-                            ),
-                        ],
-                    )
-                })
-                .unwrap_or_default()
-        };
-        if srs.is_empty() {
-            ui.label(RichText::new(x.no_srs).italics());
-        }
-        ui.radio_value(&mut self.all_on_one, true, o.all_on_one);
-        ui.add_enabled_ui(self.all_on_one, |ui| {
-            ComboBox::from_id_salt("ovf-sr-all")
-                .selected_text(self.sr.as_ref().map(label).unwrap_or_default())
-                .width(420.0)
-                .show_ui(ui, |ui| {
-                    for (r, _) in &srs {
-                        ui.selectable_value(&mut self.sr, Some((*r).clone()), label(r));
-                    }
-                });
-        });
-        ui.radio_value(&mut self.all_on_one, false, o.each_on_own);
-        ui.add_enabled_ui(!self.all_on_one, |ui| {
-            Grid::new("ovf-disks")
-                .num_columns(2)
-                .striped(true)
-                .spacing([14.0, 4.0])
-                .show(ui, |ui| {
-                    ui.strong(o.col_vm_disk);
-                    ui.strong(o.col_target_sr);
-                    ui.end_row();
-                    for (i, (row, sr)) in self.disks.iter_mut().enumerate() {
-                        ui.label(format!("{} - {}", row.vm, row.label));
-                        ComboBox::from_id_salt(format!("ovf-sr-{i}"))
-                            .selected_text(sr.as_ref().map(label).unwrap_or_default())
-                            .width(320.0)
-                            .show_ui(ui, |ui| {
-                                for (r, _) in &srs {
-                                    ui.selectable_value(sr, Some((*r).clone()), label(r));
-                                }
-                            });
-                        ui.end_row();
-                    }
-                });
-        });
+        let rows = self
+            .disks
+            .iter_mut()
+            .map(|(row, sr)| (format!("{} - {}", row.vm, row.label), sr));
+        storage_choice(
+            ui,
+            conn,
+            host.as_ref(),
+            "ovf",
+            &mut self.all_on_one,
+            &mut self.sr,
+            rows,
+        );
         if let Some(e) = self.storage_error(conn) {
             ui.colored_label(ui.visuals().error_fg_color, e);
         }

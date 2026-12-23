@@ -1648,7 +1648,7 @@ async fn upload_disk(
 }
 
 /// `aa:bb:cc:dd:ee:ff`.
-fn valid_mac(mac: &str) -> bool {
+pub(crate) fn valid_mac(mac: &str) -> bool {
     let parts: Vec<&str> = mac.split(':').collect();
     parts.len() == 6
         && parts

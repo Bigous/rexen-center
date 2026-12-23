@@ -420,9 +420,10 @@ fn size(bytes: u64) -> String {
     xen_core::format::disk_size(i64::try_from(bytes).unwrap_or(i64::MAX))
 }
 
-fn open_page(url: &str) {
+/// Opens a web page in the browser.
+pub(crate) fn open_page(url: &str) {
     if let Err(e) = apply::open_external(std::ffi::OsStr::new(url)) {
-        tracing::warn!(%url, error = %e, "cannot open the release page");
+        tracing::warn!(%url, error = %e, "cannot open the page");
     }
 }
 
