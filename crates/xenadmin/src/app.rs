@@ -132,6 +132,8 @@ pub(crate) enum MenuCommand {
     DisconnectAll,
     Import,
     ExportInventory,
+    Backups,
+    RestoreFromBackup,
     Cut,
     Copy,
     Paste,
@@ -289,6 +291,8 @@ pub struct XenAdminApp {
     health: crate::health_ui::HealthUi,
     balance: crate::balance_ui::BalanceUi,
     inventory: crate::inventory_ui::InventoryUi,
+    /// Backup jobs, and restoring from their files.
+    backup: crate::backup_ui::BackupUi,
     /// The approval of an assistant's changes (the MCP server asks).
     mcp: crate::mcp_ui::McpApprovalUi,
 }
@@ -360,6 +364,7 @@ impl XenAdminApp {
             health: crate::health_ui::HealthUi::default(),
             balance: crate::balance_ui::BalanceUi::default(),
             inventory: crate::inventory_ui::InventoryUi::default(),
+            backup: crate::backup_ui::BackupUi::default(),
             org: crate::org_ui::OrgUi::default(),
             dev: crate::dev_ui::DevUi::default(),
             last_selection: None,
@@ -388,6 +393,13 @@ impl XenAdminApp {
     /// none unless they add it).
     pub fn with_updates(mut self, update: crate::update_ui::UpdateUi) -> Self {
         self.update = update;
+        self
+    }
+
+    /// Shows the backup jobs of a configuration folder (`main`; the tests'
+    /// windows have none unless they add it).
+    pub fn with_backups(mut self, backup: crate::backup_ui::BackupUi) -> Self {
+        self.backup = backup;
         self
     }
 
@@ -792,11 +804,15 @@ impl XenAdminApp {
 
     /// File > Import: `ImportCommand` with the selection as the home server.
     fn open_import(&mut self, state: &AppState) {
-        let target = match &self.selection {
+        self.xva.open_import(self.home_server(state));
+    }
+
+    /// The selection as the home server of an imported or restored VM.
+    fn home_server(&self, state: &AppState) -> Option<(ConnectionId, Option<Ref<xapi::Host>>)> {
+        match &self.selection {
             Some(Selection::Host(c, h)) => Some((*c, Some(h.clone()))),
             _ => self.selected_conn_id(state).map(|c| (c, None)),
-        };
-        self.xva.open_import(target);
+        }
     }
 
     fn disconnect_all(&mut self, state: &AppState) {
@@ -917,6 +933,13 @@ impl XenAdminApp {
                 ui.close();
             }
             if ui
+                .button(crate::backup_strings::backup_strings().menu_restore)
+                .clicked()
+            {
+                self.backup.open_restore(self.home_server(state));
+                ui.close();
+            }
+            if ui
                 .add_enabled(
                     any_connected,
                     Button::new(crate::health_strings::health_strings().export_menu),
@@ -988,6 +1011,13 @@ impl XenAdminApp {
                 self.host_updates.open(self.selected_conn_id(state));
                 ui.close();
             }
+            if ui
+                .button(crate::backup_strings::backup_strings().menu_backups)
+                .clicked()
+            {
+                self.backup.open_manage();
+                ui.close();
+            }
             if ui.button(s.menu_options).clicked() {
                 self.options_open = true;
                 ui.close();
@@ -1022,7 +1052,7 @@ impl XenAdminApp {
     /// Services, Hide, Quit), then the window's menus with Edit after File
     /// and Window before Help. Tools > Options is the application menu's
     /// Settings…, and Help > About and Help > Check for Updates… are its
-    /// first items, where macOS apps put them.
+    /// first items, where macOS apps put them; Tools > Backups is in File.
     fn native_menus(&mut self, ctx: &Context, state: &AppState) -> Vec<Menu<MenuCommand>> {
         let s = strings();
         let product = branding::PRODUCT_NAME;
@@ -1084,9 +1114,20 @@ impl XenAdminApp {
                     MenuCommand::Import,
                 ),
                 Item::command(
+                    crate::backup_strings::backup_strings().menu_restore,
+                    true,
+                    MenuCommand::RestoreFromBackup,
+                ),
+                Item::command(
                     crate::health_strings::health_strings().export_menu,
                     any_connected,
                     MenuCommand::ExportInventory,
+                ),
+                Item::Separator,
+                Item::command(
+                    crate::backup_strings::backup_strings().menu_backups,
+                    true,
+                    MenuCommand::Backups,
                 ),
             ],
         );
@@ -1334,6 +1375,8 @@ impl XenAdminApp {
             MenuCommand::DisconnectAll => self.disconnect_all(state),
             MenuCommand::Import => self.open_import(state),
             MenuCommand::ExportInventory => self.inventory.open(),
+            MenuCommand::Backups => self.backup.open_manage(),
+            MenuCommand::RestoreFromBackup => self.backup.open_restore(self.home_server(state)),
             // egui turns these into the Cut, Copy and Paste events of the
             // next frame, as for the keys.
             MenuCommand::Cut => ctx.send_viewport_cmd(ViewportCommand::RequestCut),
@@ -2862,6 +2905,8 @@ impl eframe::App for XenAdminApp {
         self.native_menu_commands(&ctx, &state);
         self.apply_appearance(&ctx, &state.settings.preferences);
         style_dialogs(&ctx, self.window_frame.as_ref());
+        self.backup.frame(&ctx);
+        self.health.jobs = self.backup.jobs();
         self.health.frame(&ctx, &state, &self.backend);
         self.update_consoles(&state);
         let shown_perf = self.selected_perf(&state);
@@ -2945,6 +2990,8 @@ impl eframe::App for XenAdminApp {
                     self.host_updates.open(Some(conn.id));
                 } else if matches!(request, DialogRequest::BalanceLoad) {
                     self.balance.open(&state, conn, &self.backend);
+                } else if let DialogRequest::RestoreFromBackup(host) = request {
+                    self.backup.open_restore(Some((conn.id, host)));
                 } else if crate::migrate_ui::takes(conn, &request) {
                     self.migrate.open(conn, request);
                 } else if request.is_device() {
@@ -3026,6 +3073,9 @@ impl eframe::App for XenAdminApp {
         self.balance
             .windows(&ctx, &state, &mut self.ops, &self.backend);
         self.inventory.windows(&ctx, &state, &self.health);
+        self.backup
+            .windows(&ctx, &state, &mut self.ops, &self.backend);
+        self.errors.append(&mut self.backup.errors);
         self.health_requests();
         self.dev.windows(&ctx, &state, &mut self.ops, &self.backend);
         self.errors.append(&mut self.dev.errors);
@@ -3279,6 +3329,8 @@ mod tests {
     // Health checks, load balancing and the inventory export
     // (`app/tests/health.rs`).
     mod health;
+    // Backup jobs and restoring from their files (`app/tests/backup.rs`).
+    mod backup;
     // The approval of an MCP plan in the window, with the MCP server and
     // the mock (`app/tests/mcp_approval.rs`).
     mod mcp_approval;

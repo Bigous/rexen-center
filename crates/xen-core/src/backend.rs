@@ -225,6 +225,9 @@ pub enum Command {
     /// Ask every live server of `connection` for its pending updates
     /// (Check Now); the answers appear in [`ConnectionView::updates`].
     CheckHostUpdates { connection: ConnectionId },
+    /// Verify Backup: hash the files of the restore point in this folder,
+    /// and of those it builds on, against their manifests.
+    VerifyBackup { dir: std::path::PathBuf },
     /// Drop finished entries from the operation history.
     ClearFinishedOperations,
     /// Change and save the preferences.
@@ -270,6 +273,27 @@ impl ConnectionError {
                     )
             }
             _ => true,
+        }
+    }
+
+    /// The error as English text, for processes without a window (no
+    /// secret: XAPI errors carry codes and parameters, never the password,
+    /// and session references are redacted by the client).
+    pub fn describe(&self) -> String {
+        match self {
+            Self::CertificateRejected => "certificate not trusted".into(),
+            Self::PasswordRequired => format!(
+                "no saved password for this server (save it with `{} --add-server` or Remember password in the window)",
+                crate::branding::BINARY_NAME
+            ),
+            Self::PasswordUnavailable(e) => {
+                format!("the saved password could not be read from the keyring: {e}")
+            }
+            Self::Connect(e) => format!("could not connect: {e}"),
+            Self::Unsupported(e) => format!("unsupported server: {e}"),
+            Self::AlreadyConnected { existing } => format!("already connected as {existing}"),
+            Self::TooManyRedirects => "too many pool coordinator redirects".into(),
+            Self::Lost(e) => format!("connection lost: {e}"),
         }
     }
 
@@ -527,6 +551,8 @@ pub struct BackendOptions {
     /// says it is busy (Xen Orchestra: 2 s, 10 times).
     pub updates_busy_retry: Duration,
     pub updates_busy_tries: u32,
+    /// How long a restore test waits for the guest agent.
+    pub backup_agent_timeout: Duration,
     /// Faults injected into transfers, for tests.
     #[doc(hidden)]
     pub transfer_faults: crate::xva_run::TransferFaults,
@@ -561,6 +587,7 @@ impl Default for BackendOptions {
             updates_auto_check_delay: Duration::from_secs(10),
             updates_busy_retry: Duration::from_secs(2),
             updates_busy_tries: 10,
+            backup_agent_timeout: Duration::from_secs(600),
             transfer_faults: crate::xva_run::TransferFaults::default(),
         }
     }
@@ -960,6 +987,7 @@ impl Shared {
             status: OperationStatus::Running,
             progress: None,
             task: None,
+            cancellable: false,
             object: None,
             step: None,
             elevated_as: None,
@@ -1191,6 +1219,9 @@ async fn run(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>
                 {
                     operations::cancel_task(&shared, connection, session, task, false);
                 }
+            }
+            Command::VerifyBackup { dir } => {
+                crate::backup_run::start_verify(&shared, dir);
             }
             Command::FinishImport { operation, finish } => {
                 shared.finish_import(operation, finish);

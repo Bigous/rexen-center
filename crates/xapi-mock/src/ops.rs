@@ -100,6 +100,9 @@ pub(crate) const ROLES: &[&str] = &[
 const PERMISSIONS: &[(&str, &str)] = &[
     ("task.destroy", "read-only"),
     ("task.cancel", "read-only"),
+    ("task.create", "read-only"),
+    ("vm.create", "vm-admin"),
+    ("vm.set_bios_strings", "vm-admin"),
     ("vm.assert_can_boot_here", "read-only"),
     ("host.get_vms_which_prevent_evacuation", "read-only"),
     ("vm.start", "vm-operator"),

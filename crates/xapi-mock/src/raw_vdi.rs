@@ -6,6 +6,9 @@
 //!   other disk holds made-up content (`vhd::made_up`). The VHD has
 //!   no length (it ends when the connection closes, as XAPI's), the raw
 //!   bytes have one. A disk attached to a running VM is `VDI_IN_USE`.
+//!   With `base=<vdi>` the VHD is a differencing one: what changed since
+//!   that disk (a snapshot). A base whose SR has no VHDs
+//!   ([`MockServer::refuse_deltas`]) fails as on a real server.
 //! * `PUT /import_raw_vdi?session_id=…&task_id=…&vdi=…&format=vhd|raw`
 //!   writes the body into the disk as it arrives (a dynamic VHD, or raw
 //!   bytes from the disk's start); content larger than the disk, or a VHD
@@ -20,6 +23,7 @@
 //! ([`MockServer::vdi_digest`]) is that of its bytes
 //! ([`crate::vhd::content_digest`]).
 //!
+//! [`MockServer::refuse_deltas`]: crate::MockServer::refuse_deltas
 //! [`MockServer::fail_method`]: crate::MockServer::fail_method
 //! [`MockServer::vdi_digest`]: crate::MockServer::vdi_digest
 
@@ -59,6 +63,25 @@ fn find_vdi(db: &Db, name: &str) -> Option<String> {
     db.objects.iter().find_map(|((c, r), rec)| {
         (c == "vdi" && rec.get("uuid").and_then(Value::as_str) == Some(name)).then(|| r.clone())
     })
+}
+
+impl Db {
+    /// What a disk holds: what was written to it, else made-up content.
+    pub(crate) fn vdi_content(&self, vdi: &str) -> Content {
+        if let Some(c) = self.xva.contents.get(vdi) {
+            return c.clone();
+        }
+        let uuid = self.get_str("vdi", vdi, "uuid").unwrap_or_default();
+        let size = self
+            .record("vdi", vdi)
+            .and_then(|r| r.get("virtual_size"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            })
+            .unwrap_or(0);
+        vhd::made_up(&uuid, size, self.xva.blocks)
+    }
 }
 
 /// The session, permission, task, disk and format of a transfer.
@@ -170,21 +193,34 @@ pub(crate) fn export(state: &Arc<State>, req: &Request<Incoming>) -> Response<Mo
         })
         .unwrap_or(0)
         .max(0) as u64;
-    let uuid = db.get_str("vdi", &vdi, "uuid").unwrap_or_default();
-    let content = db
-        .xva
-        .contents
-        .get(&vdi)
-        .cloned()
-        .unwrap_or_else(|| vhd::made_up(&uuid, size, db.xva.blocks));
+    let content = db.vdi_content(&vdi);
+    let base = match q.get("base").map(|b| find_vdi(&db, b)) {
+        None => None,
+        Some(Some(b)) if !db.xva.no_deltas => Some(db.vdi_content(&b)),
+        Some(found) => {
+            let info: &[&str] = if found.is_some() {
+                &[
+                    "INTERNAL_ERROR",
+                    "Failure(\"Cannot compute differences on non-VHD images\")",
+                ]
+            } else {
+                &["HANDLE_INVALID", "VDI", q.get("base").unwrap_or_default()]
+            };
+            db.finish_task(&task, "failure", "", info);
+            drop(db);
+            state.changed.notify_waiters();
+            return plain_body(StatusCode::INTERNAL_SERVER_ERROR, "export failed");
+        }
+    };
     let (frame, delay, drop_after) = (db.xva.frame.max(1), db.xva.delay, db.xva.drop_after);
     drop(db);
     let digest = vhd::digest(&content);
+    let write = move |content: &Content| match &base {
+        Some(b) => vhd::write_delta(size, content, b),
+        None => vhd::write_dynamic(size, content),
+    };
     let total = if vhd {
-        vhd::write_dynamic(size, &content)
-            .iter()
-            .map(|p| p.len() as u64)
-            .sum()
+        write(&content).iter().map(|p| p.len() as u64).sum()
     } else {
         size
     };
@@ -234,7 +270,7 @@ pub(crate) fn export(state: &Arc<State>, req: &Request<Incoming>) -> Response<Mo
         };
         let mut ok = true;
         if vhd {
-            for piece in vhd::write_dynamic(size, &content) {
+            for piece in write(&content) {
                 if send(&piece).await.is_err() {
                     ok = false;
                     break;
@@ -274,7 +310,7 @@ pub(crate) async fn import(
     req: Request<Incoming>,
 ) -> Result<Response<MockBody>, std::io::Error> {
     let q = query(&req);
-    let (task, vdi, vhd, capacity, delay, drop_after, pace) = {
+    let (task, vdi, vhd, capacity, held, delay, drop_after, pace) = {
         let mut db = state.db();
         let (task, vdi, vhd) = match check(
             &mut db,
@@ -299,11 +335,13 @@ pub(crate) async fn import(
             })
             .unwrap_or(0)
             .max(0) as u64;
+        let held = db.xva.contents.get(&vdi).cloned().unwrap_or_default();
         (
             task,
             vdi,
             vhd,
             capacity,
+            held,
             db.xva.delay,
             db.xva.drop_after,
             db.xva.frame.max(1),
@@ -316,7 +354,7 @@ pub(crate) async fn import(
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
     let mut body = req.into_body();
-    let mut reader = vhd::Reader::new(vhd, capacity);
+    let mut reader = vhd::Reader::onto(vhd, capacity, held);
     let mut received = 0u64;
     let failure: Option<(&str, String)> = loop {
         let next = tokio::time::timeout(Duration::from_secs(2), body.frame()).await;

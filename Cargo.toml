@@ -25,6 +25,7 @@ directories = "6"
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui = "0.37"
 egui_plot = "0.38"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }

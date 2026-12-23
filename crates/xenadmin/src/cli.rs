@@ -6,6 +6,7 @@
 //! rexencenter --mcp [--mcp-config <file>]
 //! rexencenter --mcp --http [<address>:<port>] [--mcp-config <file>]
 //! rexencenter --mcp-token [--rotate]
+//! rexencenter --backup [--job <name>] [--backup-config <file>] [--list]
 //! ```
 //!
 //! `--add-server` saves the server (marked to reconnect on the next start)
@@ -20,12 +21,17 @@
 //! another file. With `--http` it serves MCP's Streamable HTTP instead, on
 //! this machine only unless `mcp.toml` allows more; `--mcp-token` prints the
 //! bearer token its clients need, and `--rotate` replaces it.
+//!
+//! `--backup` runs the backup jobs that are due and ends
+//! ([`xen_core::backup_headless`]); it is what the operating system's
+//! scheduler starts. `--job` runs one job whether it is due or not,
+//! `--list` prints the jobs and their next run.
 
 use std::io::BufRead;
 use std::net::SocketAddr;
 
 use xapi::Endpoint;
-use xen_core::Store;
+use xen_core::{Store, backup_headless};
 
 /// What the command line asks for.
 pub enum Cli {
@@ -49,6 +55,8 @@ pub enum Cli {
     McpToken {
         rotate: bool,
     },
+    /// Run the backup jobs that are due.
+    Backup(backup_headless::Options),
     Help,
 }
 
@@ -115,6 +123,23 @@ pub fn parse(args: &[String]) -> Result<Cli, String> {
             (Some("--rotate"), Some(other)) => Err(format!("unexpected argument {other}")),
             (Some(other), _) => Err(format!("unexpected argument {other}")),
         },
+        "--backup" => {
+            let mut options = backup_headless::Options::default();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--job" => {
+                        options.job = Some(iter.next().ok_or("--job needs a name")?.clone());
+                    }
+                    "--backup-config" => {
+                        options.config =
+                            Some(iter.next().ok_or("--backup-config needs a file")?.into());
+                    }
+                    "--list" => options.list = true,
+                    other => return Err(format!("unexpected argument {other}")),
+                }
+            }
+            Ok(Cli::Backup(options))
+        }
         other => Err(format!("unknown argument {other} (see --help)")),
     }
 }
@@ -150,7 +175,10 @@ usage:
   {bin} --mcp [--mcp-config <file>]       run the MCP server on stdin/stdout (mcp.toml)
   {bin} --mcp --http [<address>:<port>] [--mcp-config <file>]
   {pad}                                   run the MCP server over HTTP
-  {bin} --mcp-token [--rotate]            print (or replace) the token of the HTTP server",
+  {bin} --mcp-token [--rotate]            print (or replace) the token of the HTTP server
+  {bin} --backup [--job <name>] [--backup-config <file>]
+  {pad}                                   run the backup jobs that are due (or that one)
+  {bin} --backup --list                   print the backup jobs and their next run",
         subtitle = xen_core::branding::SUBTITLE,
     )
 }
@@ -158,7 +186,7 @@ usage:
 /// Runs a provisioning command; returns the process exit code.
 pub fn run(cli: Cli, store: &Store) -> i32 {
     match cli {
-        Cli::Gui | Cli::Mcp { .. } | Cli::McpToken { .. } => 0,
+        Cli::Gui | Cli::Mcp { .. } | Cli::McpToken { .. } | Cli::Backup(_) => 0,
         Cli::Help => {
             println!("{}", usage());
             0
@@ -288,6 +316,29 @@ mod tests {
         ));
         assert!(parse(&args(&["--mcp-token", "--rotat"])).is_err());
         assert!(parse(&args(&["--mcp-token", "--rotate", "x"])).is_err());
+    }
+
+    #[test]
+    fn parses_backup() {
+        let backup = |list: &[&str]| match parse(&args(list)) {
+            Ok(Cli::Backup(o)) => Ok((o.job, o.config.map(|p| p.display().to_string()), o.list)),
+            Ok(_) => panic!("not --backup"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(backup(&["--backup"]), Ok((None, None, false)));
+        assert_eq!(
+            backup(&["--backup", "--job", "nightly", "--backup-config", "b.toml"]),
+            Ok((Some("nightly".into()), Some("b.toml".into()), false))
+        );
+        assert_eq!(backup(&["--backup", "--list"]), Ok((None, None, true)));
+        for bad in [
+            &["--backup", "--job"][..],
+            &["--backup", "--backup-config"],
+            &["--backup", "nightly"],
+            &["--job", "nightly"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

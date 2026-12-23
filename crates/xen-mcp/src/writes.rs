@@ -476,7 +476,7 @@ fn status_name(s: &OperationStatus) -> String {
 fn describe_failure(f: &OperationFailure) -> String {
     match f {
         OperationFailure::Xapi(e) => e.to_string(),
-        OperationFailure::Connection(e) => crate::server::describe_connection_error(e),
+        OperationFailure::Connection(e) => e.describe(),
         OperationFailure::NotConnected => "the server is not connected".into(),
         OperationFailure::Disconnected => "the connection was closed".into(),
     }

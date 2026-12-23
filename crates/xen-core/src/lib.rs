@@ -68,6 +68,10 @@ pub mod actions;
 pub mod ad;
 pub mod alerts;
 pub mod backend;
+pub mod backup;
+pub mod backup_files;
+pub mod backup_headless;
+pub mod backup_run;
 pub mod balance;
 pub mod balance_run;
 pub mod branding;
@@ -138,8 +142,8 @@ pub use model::{
     ClassMap, ConnectionModel, ModelClass, TreeHost, TreeOptions, TreePool, TreeSr, TreeVm,
 };
 pub use operations::{
-    Operation, OperationFailure, OperationKind, OperationObject, OperationStatus, OperationStep,
-    Precheck, PrecheckResult, UpdateStep, UpdatesKind,
+    BackupKind, BackupStep, Operation, OperationFailure, OperationKind, OperationObject,
+    OperationStatus, OperationStep, Precheck, PrecheckResult, UpdateStep, UpdatesKind,
 };
 pub use performance::{PerfData, PerfHandle, PerfLink, PerfStatus, PerfTarget};
 pub use rbac::{RbacCheck, SessionRbac};

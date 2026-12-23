@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use egui::collapsing_header::CollapsingState;
 use egui::{Button, ComboBox, Context, DragValue, Grid, RichText, ScrollArea, Sense, Ui};
 use xapi::{Ref, Sr, Vdi};
+use xen_core::backup::{self, Jobs};
 use xen_core::health::{self, Area, Check, Finding, FindingObject, Fix, HealthSettings, Severity};
 use xen_core::health_run::{self, HealthHandle};
 use xen_core::load::{LoadData, LoadWindow};
@@ -65,6 +66,7 @@ struct Cached {
     model: Arc<ConnectionModel>,
     settings: HealthSettings,
     load: Option<Arc<LoadData>>,
+    jobs: Arc<Jobs>,
     minute: i64,
     at: Instant,
     cost: Duration,
@@ -91,8 +93,8 @@ pub struct HealthUi {
     sorting: Sorting,
     /// The groups shown whole.
     whole: HashSet<String>,
-    /// UUIDs of the VMs a backup job covers.
-    pub backed_up: HashSet<String>,
+    /// The backup jobs, whose VMs need no snapshot schedule.
+    pub jobs: Arc<Jobs>,
     pub marked: Option<MarkedDisks>,
     /// Where a button leads, taken by the app.
     pub go: Option<(Selection, Option<Tab>)>,
@@ -146,7 +148,11 @@ impl HealthUi {
                     (None, None) => true,
                     _ => false,
                 };
-                if same_load && old.settings == *settings && old.minute == now / 60 {
+                if same_load
+                    && Arc::ptr_eq(&old.jobs, &self.jobs)
+                    && old.settings == *settings
+                    && old.minute == now / 60
+                {
                     if Arc::ptr_eq(&old.model, &conn.model) {
                         continue;
                     }
@@ -165,7 +171,7 @@ impl HealthUi {
                 settings,
                 now,
                 load: load.as_deref(),
-                backed_up: &self.backed_up,
+                backed_up: &backup::covered_vms(&self.jobs, &conn.server, &conn.model),
             });
             if settings.note_seen(&conn.model, now).is_some() {
                 backend.send(Command::NoteHealthSeen {
@@ -178,6 +184,7 @@ impl HealthUi {
                     model: conn.model.clone(),
                     settings: settings.clone(),
                     load,
+                    jobs: self.jobs.clone(),
                     minute: now / 60,
                     at: started,
                     cost: started.elapsed(),

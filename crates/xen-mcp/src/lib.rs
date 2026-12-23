@@ -45,34 +45,13 @@ pub mod writes;
 
 use std::sync::Arc;
 
-use xen_core::secrets::{SecretError, SecretStore};
 use xen_core::{BackendOptions, Store};
 
 pub use audit::AuditLog;
 pub use config::McpConfig;
 pub use server::McpServer;
 
-/// A secret store that reads through `inner` and refuses to change it, so
-/// the MCP server never writes to (or deletes from) the keyring.
-pub struct ReadOnlySecrets<S>(pub S);
-
-impl<S: SecretStore> SecretStore for ReadOnlySecrets<S> {
-    fn get(&self, account: &str) -> Result<Option<String>, SecretError> {
-        self.0.get(account)
-    }
-
-    fn set(&self, _account: &str, _secret: &str) -> Result<(), SecretError> {
-        Err(SecretError(
-            "the MCP server does not change saved passwords".into(),
-        ))
-    }
-
-    fn delete(&self, _account: &str) -> Result<(), SecretError> {
-        Err(SecretError(
-            "the MCP server does not change saved passwords".into(),
-        ))
-    }
-}
+pub use xen_core::secrets::ReadOnlySecrets;
 
 fn backend_options(store: Arc<Store>, originator: String) -> BackendOptions {
     BackendOptions {

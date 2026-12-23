@@ -67,8 +67,11 @@ pub(crate) struct World {
     pub(crate) digests: HashMap<String, String>,
     /// The largest piece of an import body read at once.
     pub(crate) largest_piece: usize,
-    /// Disk → the content `/import_raw_vdi` wrote into it.
+    /// Disk → its content, when an import, a snapshot or the test
+    /// ([`MockServer::write_vdi`](crate::MockServer::write_vdi)) set it.
     pub(crate) contents: HashMap<String, crate::vhd::Content>,
+    /// `export_raw_vdi` cannot make differencing VHDs.
+    pub(crate) no_deltas: bool,
 }
 
 impl Default for World {
@@ -85,6 +88,7 @@ impl Default for World {
             digests: HashMap::new(),
             largest_piece: 0,
             contents: HashMap::new(),
+            no_deltas: false,
         }
     }
 }
@@ -381,6 +385,8 @@ fn parse_xmlrpc(xml: &str) -> Option<Value> {
 struct ExportPlan {
     metadata: String,
     disks: Vec<(String, String, String)>,
+    /// The content of the disks whose content is known.
+    contents: HashMap<String, crate::vhd::Content>,
 }
 
 /// The `ova.xml` of `vm` and the disks it carries.
@@ -469,9 +475,14 @@ fn plan_export(db: &Db, vm: &str) -> Option<ExportPlan> {
         xml.push_str("</member></struct></value>");
     }
     xml.push_str("</data></array></value></member></struct></value>");
+    let contents = disks
+        .iter()
+        .filter_map(|(_, r, _)| Some((r.clone(), db.xva.contents.get(r)?.clone())))
+        .collect();
     Some(ExportPlan {
         metadata: xml,
         disks,
+        contents,
     })
 }
 
@@ -648,12 +659,21 @@ pub(crate) fn export(state: &Arc<State>, req: &Request<Incoming>) -> Response<Mo
         let mut digests = Vec::new();
         'disks: for (id, vdi, uuid) in &plan.disks {
             let mut digest = Digest::default();
-            for i in 0..blocks {
-                let data = block(uuid, i, block_size);
+            // (block number, content): the blocks that hold something.
+            let made_up = (0..blocks).map(|i| (i, block(uuid, i, block_size)));
+            let sent_blocks: Vec<(u64, Vec<u8>)> = match plan.contents.get(vdi) {
+                Some(c) => c
+                    .iter()
+                    .map(|(o, d)| (o / crate::vhd::CHUNK as u64, d.clone()))
+                    .collect(),
+                None => made_up.collect(),
+            };
+            let middle = sent_blocks.get(sent_blocks.len() / 2).map(|b| b.0);
+            for (i, data) in sent_blocks {
                 digest.add(&data);
                 let name = format!("{id}/{i:08}");
                 let mut sum = if xxhash { xxh64(&data) } else { sha1(&data) };
-                if corrupt && i == blocks / 2 {
+                if corrupt && Some(i) == middle {
                     sum = sum.chars().rev().collect();
                 }
                 let ext = if xxhash { "xxhash" } else { "checksum" };
@@ -725,6 +745,7 @@ fn create_objects(
     xml: &str,
     sr: &str,
     task: &str,
+    keep_macs: bool,
     made: &mut Made,
 ) -> Result<(), String> {
     let doc = parse_xmlrpc(xml).ok_or("ova.xml is not XML-RPC")?;
@@ -861,7 +882,9 @@ fn create_objects(
             continue;
         };
         let record = json!({
-            "VM": vm, "network": network, "device": s(&v, "device"), "MAC": s(&v, "MAC"),
+            "VM": vm, "network": network, "device": s(&v, "device"),
+            // Without `restore=true` XAPI gives the interfaces new addresses.
+            "MAC": if keep_macs { s(&v, "MAC") } else { String::new() },
             "MTU": int(&v, "MTU").max(68), "locking_mode": "network_default",
             "ipv4_configuration_mode": "None", "ipv6_configuration_mode": "None",
         });
@@ -1022,13 +1045,14 @@ pub(crate) async fn import(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    let pacing = (delay, drop_after, pace, q.get("restore") == Some("true"));
     let body = req.into_body();
     // XAPI answers at once, then reads the archive; the answer ends (or the
     // connection drops) once the import is over.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
     let state = state.clone();
     tokio::spawn(async move {
-        let read = read_import(&state, &task, &sr, (delay, drop_after, pace), length, body).await;
+        let read = read_import(&state, &task, &sr, pacing, length, body).await;
         if let Err(e) = read {
             let _ = tx.send(Err(e)).await;
         }
@@ -1045,12 +1069,14 @@ async fn read_import(
     state: &Arc<State>,
     task: &str,
     sr: &str,
-    (delay, drop_after, pace): (Duration, Option<u64>, usize),
+    (delay, drop_after, pace, restore): (Duration, Option<u64>, usize, bool),
     length: u64,
     mut body: Incoming,
 ) -> Result<(), std::io::Error> {
     let (task, sr) = (task.to_owned(), sr.to_owned());
     let mut reader = Reader::default();
+    // A gzipped archive, told by its first bytes.
+    let mut gunzip: Option<Option<flate2::write::GzDecoder<Vec<u8>>>> = None;
     let mut made = Made::default();
     let mut received = 0u64;
     let failure: Option<Fail> = loop {
@@ -1100,7 +1126,7 @@ async fn read_import(
                     |name: &str, content: &[u8], block: Option<(String, Vec<u8>)>| {
                         if name == "ova.xml" {
                             let xml = String::from_utf8_lossy(content);
-                            return create_objects(&mut *db, &xml, &sr, &task, &mut made)
+                            return create_objects(&mut *db, &xml, &sr, &task, restore, &mut made)
                                 .map_err(|e| Fail::Api("IMPORT_ERROR", e));
                         }
                         let Some((block_name, data)) = block else {
@@ -1123,6 +1149,17 @@ async fn read_import(
                         }
                         if let Some(vdi) = made.vdis.get(&id) {
                             let n = data.len() as i64;
+                            let index: Option<u64> =
+                                block_name.split('/').nth(1).and_then(|i| i.parse().ok());
+                            if let Some(i) = index
+                                && data.len() == crate::vhd::CHUNK
+                            {
+                                db.xva
+                                    .contents
+                                    .entry(vdi.clone())
+                                    .or_default()
+                                    .insert(i * crate::vhd::CHUNK as u64, data.clone());
+                            }
                             db.modify("vdi", vdi, |r| {
                                 let used = r
                                     .get("physical_utilisation")
@@ -1133,7 +1170,22 @@ async fn read_import(
                         }
                         Ok(())
                     };
-                Ok(reader.feed(&data, &mut on_entry))
+                let gz = gunzip.get_or_insert_with(|| {
+                    data.starts_with(&[0x1f, 0x8b])
+                        .then(|| flate2::write::GzDecoder::new(Vec::new()))
+                });
+                Ok(match gz {
+                    None => reader.feed(&data, &mut on_entry),
+                    Some(d) => {
+                        use std::io::Write;
+                        let fed = d.write_all(&data).and_then(|()| d.flush());
+                        let plain = std::mem::take(d.get_mut());
+                        match fed {
+                            Ok(()) => reader.feed(&plain, &mut on_entry),
+                            Err(e) => Err(Fail::Api("IMPORT_ERROR", e.to_string())),
+                        }
+                    }
+                })
             }
         };
         state.changed.notify_waiters();

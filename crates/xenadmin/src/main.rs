@@ -26,6 +26,8 @@ mod about;
 mod ad_ui;
 mod alerts_view;
 mod app;
+mod backup_strings;
+mod backup_ui;
 mod balance_ui;
 mod branding;
 mod cli;
@@ -130,6 +132,9 @@ fn main() -> eframe::Result<()> {
     if let cli::Cli::Mcp { config, http } = command {
         std::process::exit(run_mcp(paths, config, http, migration));
     }
+    if let cli::Cli::Backup(options) = command {
+        std::process::exit(run_backup(paths, options, migration));
+    }
     let _log_guard = logging::init(paths.as_ref(), branding::APP_ID);
     report_migration(migration);
     if let cli::Cli::McpToken { rotate } = command {
@@ -145,6 +150,7 @@ fn main() -> eframe::Result<()> {
     let approvals = paths
         .as_ref()
         .map(|p| xen_mcp::approval::Approvals::in_config_dir(&p.dir));
+    let backups = backup_ui::BackupUi::new(paths.as_ref().map(|p| p.dir.clone()));
     let store = match paths {
         Some(paths) => {
             tracing::info!(dir = %paths.dir.display(), location = ?paths.location, "configuration");
@@ -219,6 +225,7 @@ fn main() -> eframe::Result<()> {
             );
             let mut app = app::XenAdminApp::new(backend)
                 .with_window_frame(window_frame)
+                .with_backups(backups)
                 .with_updates(update_ui::UpdateUi::new(updater, updates.1));
             if let Some(approvals) = approvals {
                 app = app.with_mcp_approvals(mcp_ui::McpApprovalUi::new(
@@ -461,6 +468,56 @@ fn run_mcp(
             1
         }
     };
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    code
+}
+
+/// `--backup`: the backup jobs that are due, with the saved servers, pins
+/// and keyring read only; returns the exit code.
+fn run_backup(
+    paths: Option<ConfigPaths>,
+    asked: xen_core::backup_headless::Options,
+    migration: Option<Result<Migrated, String>>,
+) -> i32 {
+    let _log_guard = logging::init(paths.as_ref(), &format!("{}-backup", branding::APP_ID));
+    report_migration(migration);
+    let Some(paths) = paths else {
+        eprintln!("no configuration directory: the backup jobs need the saved servers");
+        return 2;
+    };
+    tracing::info!(dir = %paths.dir.display(), job = asked.job, "backup starting");
+    let secrets: Arc<dyn SecretStore> = Arc::new(xen_core::secrets::ReadOnlySecrets(
+        KeyringSecretStore::new(keyring_service()),
+    ));
+    let store = Arc::new(Store::open_read_only(paths, secrets));
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("xen-backup")
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("failed to start the async runtime: {e}");
+            return 2;
+        }
+    };
+    let options = xen_core::BackendOptions {
+        originator: branding::originator(),
+        ..Default::default()
+    };
+    let code = runtime.block_on(xen_core::backup_headless::run(
+        store,
+        options,
+        asked,
+        shutdown_signal(),
+        |line| {
+            // A scheduler may have closed the pipe: not a reason to stop.
+            use std::io::Write;
+            let _ = writeln!(std::io::stdout(), "{line}");
+        },
+    ));
+    tracing::info!(code, "backup ended");
     runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     code
 }

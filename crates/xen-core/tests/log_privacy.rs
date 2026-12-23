@@ -124,6 +124,39 @@ async fn logs_never_contain_passwords_or_session_refs() {
         server.call_count("task.destroy") == 2
     })
     .await;
+    // A backup: the exports carry the session reference in their query
+    // string.
+    let to = std::env::temp_dir().join(format!("rexen-log-privacy-{}", std::process::id()));
+    std::fs::create_dir_all(&to).unwrap();
+    h.backend.send(Command::Action {
+        connection: conn,
+        request: xen_core::ActionRequest::RunBackup(Box::new(xen_core::backup::Job {
+            name: "nightly".into(),
+            server: server.address(),
+            vms: vec!["0b0b0b0b-0000-4000-8000-000000000002".into()],
+            mode: xen_core::backup::Mode::Incremental,
+            destination: to.display().to_string(),
+            ..Default::default()
+        })),
+    });
+    let state = h
+        .wait_for("backup ended", |s| {
+            s.operations
+                .iter()
+                .any(|o| matches!(o.kind, xen_core::OperationKind::Backup(_)) && !o.is_running())
+        })
+        .await;
+    let backup = state
+        .operations
+        .iter()
+        .find(|o| matches!(o.kind, xen_core::OperationKind::Backup(_)))
+        .unwrap();
+    assert!(
+        matches!(backup.status, xen_core::OperationStatus::Succeeded),
+        "{:?}",
+        backup.status
+    );
+    std::fs::remove_dir_all(&to).unwrap();
     // Re-login after a forgotten session and after a restart.
     server.invalidate_sessions();
     wait_until("re-login", || {

@@ -563,6 +563,17 @@ pub enum ActionRequest {
     Balance {
         moves: Vec<(Ref<Vm>, Ref<Host>)>,
     },
+    /// Run a backup job now ([`crate::backup_run`]).
+    RunBackup(Box<crate::backup::Job>),
+    /// Restore from Backup ([`crate::backup_run`]).
+    RestoreBackup(Box<crate::backup_run::RestoreSpec>),
+    /// Restore the point in this folder to `sr` without a network, start it
+    /// and destroy it ([`crate::backup_run`]).
+    TestBackup {
+        point: std::path::PathBuf,
+        vm_name: String,
+        sr: Ref<Sr>,
+    },
     /// Forget the rolling update recorded on the pool, putting back what
     /// it changed (`restore_ha`: turn HA on again too).
     DiscardRollingUpdate {
@@ -577,6 +588,73 @@ impl ActionRequest {
             self,
             Self::InstallUpdates(_) | Self::DiscardRollingUpdate { .. }
         )
+    }
+
+    /// A backup request (run by [`crate::backup_run`]).
+    pub fn is_backup(&self) -> bool {
+        matches!(
+            self,
+            Self::RunBackup(_) | Self::RestoreBackup(_) | Self::TestBackup { .. }
+        )
+    }
+
+    /// The RBAC calls of a backup request.
+    fn backup_rbac_methods(&self) -> Vec<&'static str> {
+        use crate::backup::Mode;
+        const RESTORE: [&str; 14] = [
+            "vm.create",
+            "vm.destroy",
+            "vm.set_name_label",
+            "vm.set_name_description",
+            "vm.set_is_a_template",
+            "vm.set_bios_strings",
+            "vm.remove_from_other_config",
+            "vdi.create",
+            "vdi.destroy",
+            "vbd.create",
+            "vif.create",
+            "vif.destroy",
+            "http/put_import",
+            "http/put_import_raw_vdi",
+        ];
+        const TEST: [&str; 2] = ["vm.start", "vm.hard_shutdown"];
+        let mut m = vec!["task.create"];
+        match self {
+            Self::RunBackup(job) => {
+                m.extend([
+                    "vm.snapshot",
+                    "vm.add_to_other_config",
+                    "vm.remove_from_other_config",
+                    "vm.destroy",
+                    "vdi.destroy",
+                ]);
+                m.extend(match job.mode {
+                    Mode::Full => &["vm.set_is_a_template", "http/get_export"][..],
+                    Mode::Incremental => &["http/get_export_raw_vdi"],
+                });
+                if job.test_sr.is_some() {
+                    m.extend(RESTORE);
+                    m.extend(TEST);
+                }
+            }
+            Self::RestoreBackup(spec) => {
+                m.extend(RESTORE);
+                if spec.affinity.is_some() {
+                    m.push("vm.set_affinity");
+                }
+                if spec.start {
+                    m.push("vm.start");
+                }
+            }
+            _ => {
+                m.extend(RESTORE);
+                m.extend(TEST);
+            }
+        }
+        m.extend(TASK);
+        let mut seen = std::collections::HashSet::new();
+        m.retain(|x| seen.insert(*x));
+        m
     }
 
     /// A migration or move of the F12a wizard (run by
@@ -1041,7 +1119,11 @@ impl ActionRequest {
             m.push("task.destroy");
             return m;
         }
+        if self.is_backup() {
+            return self.backup_rbac_methods();
+        }
         let own: &[&str] = match self {
+            Self::RunBackup(_) | Self::RestoreBackup(_) | Self::TestBackup { .. } => &[],
             Self::DismissAlerts { .. } => return vec!["message.destroy"],
             Self::InstallUpdates(spec) => {
                 let mut m = crate::host_updates::rbac_methods(spec.mode);

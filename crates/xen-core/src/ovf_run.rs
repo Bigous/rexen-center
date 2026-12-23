@@ -289,7 +289,11 @@ fn file_error(e: std::io::Error) -> TaskOutcome {
 
 /// `Export`: what the descriptor says of `vm` (its disks' files named
 /// `<vdi uuid>.vhd[.gz]`).
-fn describe_vm(m: &crate::model::ConnectionModel, vm: &VmRecord, compress: bool) -> ExportedVm {
+pub(crate) fn describe_vm(
+    m: &crate::model::ConnectionModel,
+    vm: &VmRecord,
+    compress: bool,
+) -> ExportedVm {
     let mut out = ExportedVm {
         id: ovf::new_guid(),
         name: vm.name_label.clone(),
@@ -1453,7 +1457,7 @@ async fn import_systems(
     Ok(())
 }
 
-fn cd_record(vm: &Ref<Vm>, device: &str) -> xapi::VbdRecord {
+pub(crate) fn cd_record(vm: &Ref<Vm>, device: &str) -> xapi::VbdRecord {
     xapi::VbdRecord {
         vm: vm.clone(),
         vdi: Ref::null(),

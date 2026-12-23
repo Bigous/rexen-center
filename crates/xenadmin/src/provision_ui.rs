@@ -142,6 +142,9 @@ pub enum DialogRequest {
     DrWizard,
     /// The Install Updates wizard for this connection's pool or server.
     InstallUpdates,
+    /// Restore from Backup..., to this server or the pool
+    /// ([`crate::backup_ui`]).
+    RestoreFromBackup(Option<Ref<Host>>),
     /// Balance Load... of a pool ([`crate::balance_ui`]).
     BalanceLoad,
     /// Manage vTPMs... (`VtpmManagementDialog`, F14a).
@@ -528,7 +531,13 @@ impl ProvisionUi {
                 };
                 confirm(
                     branding::PRODUCT_NAME,
-                    fill(p.remove_snapshot_text, &[("what", &what)]),
+                    match crate::backup_ui::delete_warning(m, &snapshots) {
+                        Some(warning) => format!(
+                            "{}\n\n{warning}",
+                            fill(p.remove_snapshot_text, &[("what", &what)])
+                        ),
+                        None => fill(p.remove_snapshot_text, &[("what", &what)]),
+                    },
                     p.yes,
                     ActionRequest::DeleteSnapshots { snapshots },
                 )
@@ -732,6 +741,7 @@ impl ProvisionUi {
             | DialogRequest::DrWizard
             | DialogRequest::InstallUpdates
             | DialogRequest::BalanceLoad
+            | DialogRequest::RestoreFromBackup(_)
             | DialogRequest::ManageVtpm(_)
             | DialogRequest::MemorySettings(_) => {
                 return;
@@ -1057,10 +1067,11 @@ impl ProvisionUi {
                                     .map(|t| xen_core::format::datetime_utc(t, true))
                                     .unwrap_or_default(),
                             );
-                            ui.label(if s.name_description.is_empty() {
-                                p.none
-                            } else {
-                                &s.name_description
+                            let note = crate::backup_ui::snapshot_note(s);
+                            ui.label(match &note {
+                                Some(note) => note,
+                                None if s.name_description.is_empty() => p.none,
+                                None => &s.name_description,
                             });
                             ui.end_row();
                         }

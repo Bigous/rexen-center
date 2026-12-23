@@ -89,6 +89,27 @@ fn footer(size: u64, disk_type: u32, data_offset: u64) -> Vec<u8> {
 
 /// A dynamic VHD of a `size`-byte disk holding `content`, in pieces.
 pub(crate) fn write_dynamic(size: u64, content: &Content) -> Vec<Vec<u8>> {
+    write(size, content, None)
+}
+
+/// What changed in `content` since `base`, as a differencing VHD: the
+/// blocks with a changed chunk, whose sector bitmap marks only the changed
+/// chunks (a chunk emptied since is written as zeros).
+pub(crate) fn write_delta(size: u64, content: &Content, base: &Content) -> Vec<Vec<u8>> {
+    let mut changed = Content::new();
+    for (o, chunk) in content {
+        if base.get(o) != Some(chunk) {
+            changed.insert(*o, chunk.clone());
+        }
+    }
+    for o in base.keys().filter(|o| !content.contains_key(o)) {
+        changed.insert(*o, vec![0u8; CHUNK]);
+    }
+    write(size, &changed, Some("base.vhd"))
+}
+
+/// A dynamic VHD of `content`, or with `parent` a differencing one.
+fn write(size: u64, content: &Content, parent: Option<&str>) -> Vec<Vec<u8>> {
     let entries = size.div_ceil(VHD_BLOCK);
     let bat_bytes = (entries * 4).div_ceil(512) * 512;
     let table_offset = 512 + 1024;
@@ -99,6 +120,12 @@ pub(crate) fn write_dynamic(size: u64, content: &Content) -> Vec<Vec<u8>> {
     header[24..28].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     header[28..32].copy_from_slice(&(entries as u32).to_be_bytes());
     header[32..36].copy_from_slice(&(VHD_BLOCK as u32).to_be_bytes());
+    if let Some(name) = parent {
+        header[40..56].copy_from_slice(b"xapi-mock-parent");
+        for (i, c) in name.encode_utf16().enumerate() {
+            header[64 + i * 2..66 + i * 2].copy_from_slice(&c.to_be_bytes());
+        }
+    }
     let sum = checksum(&header, 36);
     header[36..40].copy_from_slice(&sum.to_be_bytes());
     // The blocks with content, in order.
@@ -112,15 +139,18 @@ pub(crate) fn write_dynamic(size: u64, content: &Content) -> Vec<Vec<u8>> {
         bat[at..at + 4].copy_from_slice(&(next as u32).to_be_bytes());
         next += (bitmap + VHD_BLOCK) / 512;
     }
-    let foot = footer(size, 3, 512);
+    let foot = footer(size, if parent.is_some() { 4 } else { 3 }, 512);
     let mut out = vec![foot.clone(), header, bat];
     for b in used {
-        let mut data = vec![0xFFu8; bitmap as usize];
+        let mut data = vec![if parent.is_some() { 0 } else { 0xFFu8 }; bitmap as usize];
         let start = b * VHD_BLOCK;
         let mut block = vec![0u8; VHD_BLOCK as usize];
         for (o, chunk) in content.range(start..start + VHD_BLOCK) {
             let at = (o - start) as usize;
             block[at..at + chunk.len()].copy_from_slice(chunk);
+            // One bit a sector: a chunk is 16 whole bytes of the bitmap.
+            let bits = at / 512 / 8;
+            data[bits..bits + CHUNK / 512 / 8].fill(0xFF);
         }
         data.extend_from_slice(&block);
         out.push(data);
@@ -159,6 +189,15 @@ enum Stage {
 }
 
 impl Reader {
+    /// [`Reader::new`] onto a disk that already holds `content`: a VHD
+    /// changes the sectors it has and leaves the others.
+    pub(crate) fn onto(vhd: bool, capacity: u64, content: Content) -> Self {
+        Self {
+            content,
+            ..Self::new(vhd, capacity)
+        }
+    }
+
     pub(crate) fn new(vhd: bool, capacity: u64) -> Self {
         Self {
             vhd,
@@ -240,8 +279,8 @@ impl Reader {
                     if &f[..8] != b"conectix" || be32(&f, 64) != checksum(&f, 64) {
                         return Err(Refused("not a dynamic VHD (no footer copy)".into()));
                     }
-                    if be32(&f, 60) != 3 {
-                        return Err(Refused("not a dynamic VHD".into()));
+                    if !matches!(be32(&f, 60), 3 | 4) {
+                        return Err(Refused("not a dynamic or differencing VHD".into()));
                     }
                     self.vhd_size = be64(&f, 48);
                     if self.vhd_size > self.capacity {
@@ -288,7 +327,8 @@ impl Reader {
                     let start = block * VHD_BLOCK;
                     for (i, chunk) in data[512..].chunks(CHUNK).enumerate() {
                         let o = start + (i * CHUNK) as u64;
-                        if o < self.vhd_size {
+                        // Only the sectors the bitmap marks are written.
+                        if o < self.vhd_size && data[(i * CHUNK) / 512 / 8] != 0 {
                             put(&mut self.content, o, chunk);
                         }
                     }
@@ -344,6 +384,27 @@ mod tests {
         let mut r = Reader::new(true, size);
         r.feed(&vhd[..vhd.len() / 2]).unwrap();
         assert!(r.finish().is_err());
+    }
+
+    #[test]
+    fn a_delta_changes_only_what_differs() {
+        let size = 9 << 20;
+        let base = made_up("u-1", size, 4);
+        let mut now = base.clone();
+        let emptied = *base.keys().nth(1).unwrap();
+        now.remove(&emptied);
+        put(&mut now, CHUNK as u64, &[7u8; CHUNK]);
+        let delta = write_delta(size, &now, &base).concat();
+        assert_eq!(be32(&delta, 60), 4, "a differencing VHD");
+        assert!(delta.len() < write_dynamic(size, &now).concat().len());
+        let mut r = Reader::onto(true, size, base);
+        r.feed(&delta).unwrap();
+        r.finish().unwrap();
+        assert_eq!(digest(&r.content), digest(&now));
+        // Without its parent the result is another disk.
+        let mut r = Reader::new(true, size);
+        r.feed(&delta).unwrap();
+        assert_ne!(digest(&r.content), digest(&now));
     }
 
     #[test]

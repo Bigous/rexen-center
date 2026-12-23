@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 zip = { workspace = true }
 arc-swap = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
 directories = { workspace = true }
 flate2 = { workspace = true }
 keyring = { workspace = true }

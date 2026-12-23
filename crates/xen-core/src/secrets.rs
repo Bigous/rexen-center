@@ -39,6 +39,41 @@ pub fn account_for(username: &str, endpoint: &xapi::Endpoint) -> String {
     format!("{username}@{}", endpoint.base_url())
 }
 
+impl<S: SecretStore + ?Sized> SecretStore for std::sync::Arc<S> {
+    fn get(&self, account: &str) -> Result<Option<String>, SecretError> {
+        (**self).get(account)
+    }
+
+    fn set(&self, account: &str, secret: &str) -> Result<(), SecretError> {
+        (**self).set(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), SecretError> {
+        (**self).delete(account)
+    }
+}
+
+/// A secret store that reads through the inner one and refuses to change
+/// it, so a process without a window (the MCP server, `--backup`) never
+/// writes to or deletes from the keyring.
+pub struct ReadOnlySecrets<S>(pub S);
+
+const READ_ONLY: &str = "this process does not change saved passwords";
+
+impl<S: SecretStore> SecretStore for ReadOnlySecrets<S> {
+    fn get(&self, account: &str) -> Result<Option<String>, SecretError> {
+        self.0.get(account)
+    }
+
+    fn set(&self, _account: &str, _secret: &str) -> Result<(), SecretError> {
+        Err(SecretError(READ_ONLY.into()))
+    }
+
+    fn delete(&self, _account: &str) -> Result<(), SecretError> {
+        Err(SecretError(READ_ONLY.into()))
+    }
+}
+
 /// The OS credential store. Every entry belongs to one `service` name.
 #[derive(Debug, Clone)]
 pub struct KeyringSecretStore {

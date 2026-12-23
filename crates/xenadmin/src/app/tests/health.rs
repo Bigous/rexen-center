@@ -167,6 +167,9 @@ fn the_tab_lists_what_is_wrong_and_ignores_on_request() {
     settle(&mut h);
     assert!(!shows(&h, s.badge_hint_one));
     health_tab(&mut h);
+    // The figures move the list when they come: not under the pointer.
+    step_until(&mut h, "the figures again", |h| !shows(h, s.measuring));
+    settle(&mut h);
     assert!(!shows(&h, ISO_BROKEN) && shows(&h, MAINTENANCE));
     press(&mut h, "Ignored (1)");
     // The list opens over some frames.

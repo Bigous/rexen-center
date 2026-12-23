@@ -60,6 +60,21 @@ All notable changes to ReXen Center. Versions follow the workspace version in
   The MCP server has two more read tools, `get_health` and
   `get_balance_recommendations`. Not in this change: automatic balancing
   and packing VMs onto fewer servers.
+- **Scheduled backups and restore**
+  (for [#18](https://github.com/carcamano/rexen-center/issues/18)):
+  **Tools > Backups** makes backup jobs that write VMs, chosen by name or
+  tag, to a folder or a mounted share, whole (XVA) or incrementally (a full
+  backup, then VHD files with the changed blocks), with retention that never
+  breaks a chain. `rexencenter --backup` runs the jobs that are due without
+  a window, for systemd, cron, launchd or Task Scheduler, and the window
+  shows the entry to install. Files are hashed and checked as they are
+  written, a restore point appears only once complete, and it can be
+  verified again or test-restored: started without a network, then
+  destroyed. **File > Restore from Backup** restores a point as a new VM
+  from any backup folder. The health checks list the running VMs that no
+  snapshot schedule and no job covers. Not in this change: encrypted backups, S3 and other remote
+  destinations (mount them), restoring single files, and the contents of
+  virtual TPMs.
 
 ## 0.5.0 — 2026-12-13
 

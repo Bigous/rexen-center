@@ -1040,3 +1040,122 @@ fn health_screenshots() {
         press(&mut h, crate::i18n::strings().cancel);
     }
 }
+
+/// The backups' screenshots, light and dark: the jobs with their history,
+/// the wizard, the restore wizard and the scheduler's entry. Run as
+/// [`readme_screenshots`], with `backup_screenshots` as the filter.
+#[test]
+#[ignore = "writes screenshots to REXEN_SCREENSHOTS_DIR (mock server only)"]
+fn backup_screenshots() {
+    use super::backup::{Folders, job};
+    use crate::backup_strings::backup_strings;
+    use xen_core::backup::{self, CONFIG_FILE, Jobs, Mode, STATE_FILE};
+
+    let dir =
+        PathBuf::from(std::env::var("REXEN_SCREENSHOTS_DIR").expect("set REXEN_SCREENSHOTS_DIR"));
+    std::fs::create_dir_all(&dir).expect("the screenshot folder");
+    let runtime = runtime();
+    let folders = Folders::new();
+    let server = runtime.block_on(MockServer::start(false));
+    server.set_task_timing(1, Duration::from_millis(10));
+    server.set_xva_blocks(1 << 20, 24);
+    let nightly = job(&server, &folders.to());
+    let mut weekly = nightly.clone();
+    weekly.name = "weekly-archive".into();
+    weekly.mode = Mode::Full;
+    weekly.schedule.every = backup::Every::Week;
+    weekly.schedule.days = vec![backup::Day::Sun];
+    weekly
+        .vms
+        .push("0b0b0b0b-0000-4000-8000-000000000001".into());
+    let mut broken = nightly.clone();
+    broken.name = "lab-templates".into();
+    broken.vms.push("retired-01".into());
+    broken.enabled = false;
+    Jobs {
+        jobs: vec![nightly.clone(), weekly, broken],
+    }
+    .save(&folders.config().join(CONFIG_FILE))
+    .unwrap();
+    // The runs, made without the window.
+    let store = folders.store();
+    let config = folders.config();
+    let size = SIZE;
+    let handle = runtime.handle().clone();
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(SCALE)
+        .with_render_cursor(false)
+        .wgpu()
+        .build_eframe(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            let options = BackendOptions {
+                originator: "rexen-readme-screenshots".into(),
+                updates_auto_check: false,
+                store,
+                ..Default::default()
+            };
+            XenAdminApp::new(BackendHandle::spawn(
+                &handle,
+                options,
+                Arc::new(move || ctx.request_repaint()),
+            ))
+            .with_backups(crate::backup_ui::BackupUi::new(Some(config)))
+        });
+    let s = backup_strings();
+    set_theme(&mut h, ThemeSetting::Light);
+    connect_through_dialog(&mut h, &server.address(), xapi_mock::PASSWORD);
+    step_until(&mut h, "tree", |h| {
+        h.query_by_label("Lab Pool").is_some() && first_conn(h).is_some_and(|c| c.rbac.is_some())
+    });
+    let conn = first_conn(&h).unwrap();
+    let jobs = Jobs::load(&folders.config().join(CONFIG_FILE))
+        .unwrap()
+        .jobs;
+    for (i, job) in [&jobs[0], &jobs[0], &jobs[1], &jobs[2], &jobs[0]]
+        .into_iter()
+        .enumerate()
+    {
+        server.write_vdi("OpaqueRef:vdi-db-root", i as u64, 0x40 + i as u8);
+        h.state().backend.send(Command::Action {
+            connection: conn.id,
+            request: xen_core::ActionRequest::RunBackup(Box::new(job.clone())),
+        });
+        step_until(&mut h, "the run", |h| {
+            let state = h.state().backend.state();
+            let ended = |o: &&Arc<xen_core::Operation>| {
+                matches!(o.kind, xen_core::OperationKind::Backup(_)) && !o.is_running()
+            };
+            state.operations.iter().filter(ended).count() == i + 1
+        });
+    }
+    assert!(folders.config().join(STATE_FILE).is_file());
+    for (theme, suffix) in [(ThemeSetting::Light, "light"), (ThemeSetting::Dark, "dark")] {
+        set_theme(&mut h, theme);
+        h.state_mut().events_open = false;
+        h.state_mut().backup.open_manage();
+        settle(&mut h);
+        h.get_all_by_label("[+] 1 of 1 VMs").next().unwrap().click();
+        settle(&mut h);
+        shoot(&mut h, &dir, &format!("backups-{suffix}.png"));
+        press(&mut h, s.button_schedule);
+        shoot(&mut h, &dir, &format!("backup-schedule-{suffix}.png"));
+        press(&mut h, s.button_close);
+        press(&mut h, s.button_properties);
+        for (page, name) in [
+            (s.page_vms, "vms"),
+            (s.page_mode, "mode"),
+            (s.page_destination, "destination"),
+            (s.page_schedule, "when"),
+        ] {
+            press(&mut h, page);
+            shoot(&mut h, &dir, &format!("backup-job-{name}-{suffix}.png"));
+        }
+        press(&mut h, s.cancel);
+        press(&mut h, s.button_restore);
+        step_until(&mut h, "the points", |h| shows(h, s.point_complete));
+        shoot(&mut h, &dir, &format!("restore-source-{suffix}.png"));
+        press(&mut h, crate::net_strings::net_strings().cancel);
+        press(&mut h, s.button_close);
+    }
+}

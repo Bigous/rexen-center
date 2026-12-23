@@ -544,7 +544,7 @@ async fn remove_leftovers(
 
 /// `ImportVmAction`.
 #[allow(clippy::too_many_arguments)]
-async fn import(
+pub(crate) async fn import(
     shared: &Arc<Shared>,
     connection: ConnectionId,
     op: OperationId,

@@ -18,6 +18,18 @@ use xen_core::{Command, ConnectionView, Precheck, PrecheckResult};
 use crate::server::{Args, Call, McpServer, ToolError, ToolResult};
 use crate::tools::{connections, tagged, tool};
 
+/// The backup jobs, whose VMs need no snapshot schedule; none when there
+/// are none or their file cannot be read.
+fn backup_jobs(server: &McpServer) -> xen_core::backup::Jobs {
+    let Some(dir) = &server.config_dir else {
+        return Default::default();
+    };
+    xen_core::backup::Jobs::load(&dir.join(xen_core::backup::CONFIG_FILE)).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "backup jobs");
+        Default::default()
+    })
+}
+
 pub(crate) fn definitions() -> Vec<Value> {
     let severities: Vec<&str> = Severity::ALL.map(Severity::id).to_vec();
     let areas: Vec<&str> = Area::ALL.map(Area::id).to_vec();
@@ -100,6 +112,7 @@ pub(crate) async fn get_health(server: &McpServer, call: &mut Call, args: &Args<
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
+    let jobs = backup_jobs(server);
     let mut out = Vec::new();
     let mut pools = Vec::new();
     for (c, load) in conns.iter().zip(&loads) {
@@ -108,7 +121,7 @@ pub(crate) async fn get_health(server: &McpServer, call: &mut Call, args: &Args<
             settings: &settings,
             now,
             load: Some(load),
-            backed_up: &Default::default(),
+            backed_up: &xen_core::backup::covered_vms(&jobs, &c.server, &c.model),
         });
         let [errors, warnings, information] = health::counts(found.iter());
         // Hosts whose load is not known: the checks that need it said

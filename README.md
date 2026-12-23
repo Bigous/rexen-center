@@ -62,6 +62,9 @@
   original's zoom levels and alert settings.
 - 🩹 **Server updates**: what each XCP-ng server has pending, and a rolling pool
   update that restarts one server at a time while the VMs keep running.
+- 💾 **Backups**: scheduled full or incremental VM backups to a folder or a mounted
+  share, kept for as long as you say, checked, test-restored and restored from the
+  window or by `rexencenter --backup`.
 - 🤖 **MCP server** (`rexencenter --mcp`): let an AI assistant read your pools and,
   only for the VMs you allow, operate them: lifecycle, snapshots, memory, disks,
   interfaces, migration, new VMs. It can say what it would do first (dry run) and
@@ -1000,6 +1003,93 @@ asks for full colour.
 
 </details>
 
+<details>
+<summary><b>💾 Backups</b></summary>
+
+**Tools > Backups** holds the backup jobs. A job backs up VMs of one saved
+server, chosen one by one, by tag, or both, to a folder of this computer or a
+share the system has mounted. There is no server component: the computer
+that runs ReXen Center reads the disks over HTTPS and writes the files.
+
+- **Modes.** *Full* writes the whole VM each time as an XVA file, which any
+  XCP-ng host imports without this console. *Incremental* writes a full
+  backup, then only the blocks changed since the last one, as VHD files, and
+  a new full one after `full_every` increments. The VM keeps running: a
+  snapshot is taken, read and removed. Incremental mode keeps its last
+  snapshot on the pool as the base of the next backup (on thick-provisioned
+  LVM storage it takes as much space as the disks); deleting it is safe and
+  makes the next backup a full one, and the Snapshots tab says so;
+- **Runs.** **Run Now**, or on a schedule (hourly, daily, weekly, in this
+  computer's time) that the operating system starts, see below. Runs of
+  the window are in the Events panel, with progress and Cancel;
+- **Retention.** The last `keep` restore points of each VM are kept. An
+  increment is never left without the points it needs, so incremental jobs
+  can hold up to a chain more. Nothing is removed before the new point is
+  complete;
+- **Checks.** Every file is hashed (SHA-256) and its structure checked while
+  it is written. A point is written under `*.tmp` and renamed when complete,
+  so a run that failed or was cancelled leaves nothing that looks like a
+  backup. **Verify Backup** reads a point and its chain again. A **restore
+  test** (**Test Restore**, or after each run of a job) restores the point,
+  starts the VM without a network, waits for its guest agent and destroys it;
+- **Restore.** **File > Restore from Backup** reads a folder, also one made on
+  another computer: no job or configuration is needed. The VM is always
+  restored as a new one, on the server, storage and networks you choose, and
+  the existing VM is never touched;
+- **Health** lists the running VMs that are in no snapshot schedule and no
+  enabled backup job.
+
+Not in a backup: the memory of a running or suspended VM (incremental mode),
+and the contents of a virtual TPM: a VM with one is restored with an empty
+TPM, and a disk encrypted with a key it held asks for its recovery key. The
+backup files are **not encrypted**: whoever reads the folder reads the disks.
+Incremental mode needs storage that keeps its disks as VHD (local, NFS, LVM;
+where the server cannot tell the differences the backup is a full one, and
+says so), and a server exports no VHD over 2040 GiB: use Full there.
+
+**Running on a schedule.** `rexencenter --backup` runs the jobs that are due
+and ends; start it every 15 minutes with the system's scheduler. **Tools >
+Backups > Schedule on This Computer** shows the entry to install (systemd,
+cron, launchd or Task Scheduler). It opens no window, needs no display, and
+connects with the saved servers, pinned certificates and passwords of the
+keyring, so it must run as you, with your keyring unlocked. A job missed
+while the computer was off runs once at the next start.
+
+```sh
+rexencenter --backup                    # the jobs that are due
+rexencenter --backup --job nightly      # this one, now
+rexencenter --backup --list             # the jobs and their next run
+```
+
+It exits with 0 when all went well or nothing was due, 1 when a VM's backup
+failed and 2 when a job could not run. `--backup-config <file>` reads another
+job file.
+
+The jobs are in `backups.toml` in the
+[configuration folder](#settings-passwords-and-logs). It can be written by
+hand; the window writes it anew when a job is changed there, without its
+comments:
+
+```toml
+[[job]]
+name = "nightly"
+server = "https://192.0.2.10"         # a saved server
+vms = ["web-01"]                      # names or UUIDs
+tags = ["backup"]                     # and every VM with one of these tags
+mode = "incremental"                  # or "full"
+destination = "/mnt/backups"
+schedule = { every = "day", at = "02:00" }  # "hour", "day", or "week" with days = ["sat"]
+keep = 14                             # restore points per VM
+full_every = 7                        # increments before the next full backup
+compress = true                       # gzip, on this computer
+concurrency = 2                       # VMs at the same time
+```
+
+`backup-state.toml` beside it remembers the last runs, and
+`logs/backup.jsonl` has one line per VM and run. None of them holds a password.
+
+</details>
+
 ## MCP server
 
 `rexencenter --mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
@@ -1428,7 +1518,8 @@ It holds `settings.toml` (preferences, including `theme`, `language` and
 `check_for_updates`, and the saved servers),
 `known_servers.toml` (the trusted certificate fingerprint of each
 `host:port`), `update.toml` (the last update check and a skipped version,
-see [Updates](#updates)) and `logs/` (one file per day, the last 7 kept). Tools > Options
+see [Updates](#updates)), `backups.toml` and `backup-state.toml` (the backup
+jobs and their last runs) and `logs/` (one file per day, the last 7 kept). Tools > Options
 shows where it is.
 
 Passwords are never written to these files: with "Remember password" they go
@@ -1860,6 +1951,12 @@ end to end:
   settings; a locked keyring; and the product's name and subtitle in the
   window title, the About box, the home page, `--help` and the MCP server's
   `serverInfo`;
+- the backups (`crates/xen-core/src/backup_tests.rs`,
+  `crates/xen-core/tests/backup.rs`, `crates/xen-core/tests/backup_headless.rs`,
+  `crates/xenadmin/src/app/tests/backup.rs` in the window and
+  `crates/xenadmin/tests/backup_cli.rs`, which runs the program itself): full
+  and incremental runs, retention, damaged files, a full disk, cancelling,
+  restore and restore tests, against the mock's disks with changed blocks;
 - the updates (`crates/xen-update`, and `crates/xenadmin/src/app/tests/updates.rs`
   in the window), against a fake release server on the local machine, never
   the real one: version order (never a downgrade or a pre-release), the
@@ -2137,7 +2234,7 @@ same directory explains how to rebuild it with opam.
 |---|---|
 | `crates/xapi` | XAPI client. Its hand-written core covers the transport, session, `event.from`, errors, dates, lenient decoding, TLS certificate pinning and the streamed file transfers of the HTTP handlers (`http`: downloads read piece by piece; uploads written by hand on their own connection, read from the file one buffer at a time while the server's answer is read, the connection closed at once on any failure or cancel). `src/generated/` holds every API class, record, enum and call, generated from the pinned datamodel. |
 | `crates/xapi-codegen` | The generator for `crates/xapi/src/generated/`, and the pinned datamodel in `data/`. |
-| `crates/xen-core` | UI-independent backend: the connection manager and per-connection actors (login, TOFU, redirect, heartbeat, reconnection), the live object cache (one map per class), its tree and the facts derived from it (VM home, SR state, host memory, NIC and network names), the VM and host operations (when each is offered, how each runs as XAPI tasks), VM creation, templates, snapshots and disks (`provisioning`, `provision_run`), storage (`storage`, `storage_run`), networking (`network`, `network_run`), pools and pool and server settings (`pool`, `properties`, `pool_run`), high availability and Active Directory (`ha`, `ad`, `ha_run`), XVA files and the import and export wizards' rules (`xva`: the streaming verifier, XXH64, `ova.xml`, `.gz`) and the transfers (`xva_run`), OVF/OVA packages and disk images (`ovf`: the descriptor read with roxmltree and written with quick-xml; `ovf_package`: folders and OVAs, manifests and signatures; `ova`: tar; `disk_image`: VHD, raw, ISO and the formats refused; `ovf_rules`: the wizards' rules) and their transfers (`ovf_run`), the Migrate / Move / Copy wizard's rules and runs (`migrate`, `migrate_run`), vApps (`vapp`, `vapp_run`), scheduled snapshots (`vmss`, `vmss_run`) and disaster recovery (`dr`, `dr_run`), folders, tags and custom fields (`org`, `org_run`), GPUs, USB, vTPMs and memory settings (`devices`, `memory`, `devices_run`), the external SSH and Remote Desktop consoles (`consoles`) and searches (`search`: the model and the `.xensearch` XML; `search_eval`: properties, filters, grouping, views and built-in searches; `search_metrics`: the Search tab's figures), the consoles (finding a VM's console, opening it, reconnecting), the performance feeds and default graphs, alerts and the perfmon settings, the RBAC check, the operation history, settings, known servers and the keyring store. |
+| `crates/xen-core` | UI-independent backend: the connection manager and per-connection actors (login, TOFU, redirect, heartbeat, reconnection), the live object cache (one map per class), its tree and the facts derived from it (VM home, SR state, host memory, NIC and network names), the VM and host operations (when each is offered, how each runs as XAPI tasks), VM creation, templates, snapshots and disks (`provisioning`, `provision_run`), storage (`storage`, `storage_run`), networking (`network`, `network_run`), pools and pool and server settings (`pool`, `properties`, `pool_run`), high availability and Active Directory (`ha`, `ad`, `ha_run`), XVA files and the import and export wizards' rules (`xva`: the streaming verifier, XXH64, `ova.xml`, `.gz`) and the transfers (`xva_run`), OVF/OVA packages and disk images (`ovf`: the descriptor read with roxmltree and written with quick-xml; `ovf_package`: folders and OVAs, manifests and signatures; `ova`: tar; `disk_image`: VHD, raw, ISO and the formats refused; `ovf_rules`: the wizards' rules) and their transfers (`ovf_run`), the Migrate / Move / Copy wizard's rules and runs (`migrate`, `migrate_run`), vApps (`vapp`, `vapp_run`), scheduled snapshots (`vmss`, `vmss_run`), backups (`backup`: the jobs, schedules, chains and retention; `backup_files`: hashing, checking and locking; `backup_run`; `backup_headless`: `--backup`) and disaster recovery (`dr`, `dr_run`), folders, tags and custom fields (`org`, `org_run`), GPUs, USB, vTPMs and memory settings (`devices`, `memory`, `devices_run`), the external SSH and Remote Desktop consoles (`consoles`) and searches (`search`: the model and the `.xensearch` XML; `search_eval`: properties, filters, grouping, views and built-in searches; `search_metrics`: the Search tab's figures), the consoles (finding a VM's console, opening it, reconnecting), the performance feeds and default graphs, alerts and the perfmon settings, the RBAC check, the operation history, settings, known servers and the keyring store. |
 | `crates/xen-rrd` | XAPI performance data: the `rrd_updates`, `host_rrds` and `vm_rrds` client (JSON or XML, the session reference kept out of logs and errors), their parsers, and the four archives the graphs draw from. |
 | `crates/xen-vnc` | VNC client for XAPI consoles: the `CONNECT` tunnel, the RFB protocol and decoders, the framebuffer, XT scancodes, and a fake guest console for tests (feature `testing`). Its ZRLE decoder derives from [vnc-rs](https://github.com/HsuJv/vnc-rs) 0.6.1 (MIT, see `crates/xen-vnc/LICENSE-vnc-rs`). |
 | `crates/xen-mcp` | The MCP server (`rexencenter --mcp`): the JSON-RPC handler with its stdio and HTTP transports, the HTTP token, the tools and resources over `xen-core`'s cache and operations, `mcp.toml`, the write rules and the audit log. |

@@ -650,6 +650,9 @@ impl Db {
         rec.insert("snapshots".into(), json!([]));
         self.insert("vdi", &r, Value::Object(rec));
         self.push_ref("sr", &sr, "VDIs", &r);
+        // The copy holds what the disk holds now.
+        let content = self.vdi_content(vdi);
+        self.xva.contents.insert(r.clone(), content);
         if snapshot {
             self.push_ref("vdi", vdi, "snapshots", &r);
         }
@@ -1081,6 +1084,7 @@ impl Db {
             self.drop_ref("vdi", &parent, "snapshots", vdi);
         }
         self.remove("vdi", vdi);
+        self.xva.contents.remove(vdi);
     }
 
     pub(crate) fn vm_destroy(&mut self, vm: &str) -> Reply {

@@ -571,6 +571,30 @@ impl MockServer {
         self.state.db().xva.keep_half_imported = keep;
     }
 
+    /// The digest of what a disk holds now, however it came there.
+    pub fn vdi_content_digest(&self, vdi: &str) -> String {
+        vhd::digest(&self.state.db().vdi_content(vdi))
+    }
+
+    /// The guest writes `byte` over the 64 KiB chunk `index` of a disk
+    /// (0 empties it).
+    pub fn write_vdi(&self, vdi: &str, index: u64, byte: u8) {
+        let mut db = self.state.db();
+        let mut content = db.vdi_content(vdi);
+        let at = index * vhd::CHUNK as u64;
+        if byte == 0 {
+            content.remove(&at);
+        } else {
+            content.insert(at, vec![byte; vhd::CHUNK]);
+        }
+        db.xva.contents.insert(vdi.to_owned(), content);
+    }
+
+    /// `export_raw_vdi` refuses `base=`, as for disks that are not VHDs.
+    pub fn refuse_deltas(&self, refuse: bool) {
+        self.state.db().xva.no_deltas = refuse;
+    }
+
     /// The digest of a disk's content, once exported or imported.
     pub fn vdi_digest(&self, vdi: &str) -> Option<String> {
         self.state.db().xva.digests.get(vdi).cloned()

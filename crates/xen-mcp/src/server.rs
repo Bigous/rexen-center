@@ -12,8 +12,8 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use xapi::{Endpoint, Ref};
 use xen_core::branding;
 use xen_core::{
-    BackendHandle, BackendOptions, Command, ConnectionError, ConnectionId, ConnectionStatus,
-    ConnectionView, Notification, PrecheckResult,
+    BackendHandle, BackendOptions, Command, ConnectionId, ConnectionStatus, ConnectionView,
+    Notification, PrecheckResult,
 };
 
 use crate::audit::{AuditEntry, AuditLog, Outcome, redact, rfc3339};
@@ -203,6 +203,8 @@ impl Timings {
 
 /// The MCP server: one backend, its connections, the rules and the log.
 pub struct McpServer {
+    /// Where the backup jobs are.
+    pub(crate) config_dir: Option<std::path::PathBuf>,
     pub(crate) backend: BackendHandle,
     pub(crate) config: McpConfig,
     pub(crate) slots: Vec<Slot>,
@@ -250,6 +252,7 @@ impl McpServer {
     ) -> Arc<Self> {
         options.restore_connections = false;
         let settings = options.store.settings();
+        let config_dir = options.store.paths().map(|p| p.dir.clone());
         let mut backend =
             BackendHandle::spawn(&tokio::runtime::Handle::current(), options, Arc::new(|| {}));
         let notifications = backend.take_notifications();
@@ -279,6 +282,7 @@ impl McpServer {
         }
         let server = Arc::new(Self {
             backend,
+            config_dir,
             config,
             slots,
             unknown,
@@ -598,7 +602,7 @@ async fn pump(server: std::sync::Weak<McpServer>, mut rx: UnboundedReceiver<Noti
                 p.reject();
             }
             Notification::ConnectionRefused { server: s, error } => {
-                server.set_problem(&s, describe_connection_error(&error));
+                server.set_problem(&s, error.describe());
             }
             Notification::Precheck { id, result, .. } => {
                 let waiting = server.prechecks().remove(&id);
@@ -620,38 +624,12 @@ pub(crate) fn status_text(status: &ConnectionStatus) -> String {
     match status {
         ConnectionStatus::Connecting => "connecting".into(),
         ConnectionStatus::Connected { .. } => "connected".into(),
-        ConnectionStatus::Reconnecting { attempt, error, .. } => format!(
-            "reconnecting (attempt {attempt}): {}",
-            describe_connection_error(error)
-        ),
+        ConnectionStatus::Reconnecting { attempt, error, .. } => {
+            format!("reconnecting (attempt {attempt}): {}", error.describe())
+        }
         ConnectionStatus::Failed { error } => {
-            format!("failed: {}", describe_connection_error(error))
+            format!("failed: {}", error.describe())
         }
-    }
-}
-
-/// A connection error as text (no secret: XAPI errors carry codes and
-/// parameters, never the password, and session references are redacted
-/// by the client).
-pub(crate) fn describe_connection_error(e: &ConnectionError) -> String {
-    match e {
-        ConnectionError::CertificateRejected => "certificate not trusted".into(),
-        ConnectionError::PasswordRequired => {
-            format!(
-                "no saved password for this server (save it with `{} --add-server` or Remember password in the window)",
-                branding::BINARY_NAME
-            )
-        }
-        ConnectionError::PasswordUnavailable(e) => {
-            format!("the saved password could not be read from the keyring: {e}")
-        }
-        ConnectionError::Connect(e) => format!("could not connect: {e}"),
-        ConnectionError::Unsupported(e) => format!("unsupported server: {e}"),
-        ConnectionError::AlreadyConnected { existing } => {
-            format!("already connected as {existing}")
-        }
-        ConnectionError::TooManyRedirects => "too many pool coordinator redirects".into(),
-        ConnectionError::Lost(e) => format!("connection lost: {e}"),
     }
 }
 
