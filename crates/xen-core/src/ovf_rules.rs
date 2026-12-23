@@ -3,13 +3,18 @@
 //! defaults, and the Export wizard's OVF checks.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use xapi::{Network, NetworkRecord, Ref, Sr, SrRecord, VmRecord};
 
-use crate::disk_image::{self, Image, Unsupported};
+use crate::disk::{DiskError, DiskFormat, DiskReader};
+use crate::disk_image::{self, Image, ImageFormat, Unsupported};
+use crate::disk_upload::DiskData;
 use crate::model::ConnectionModel;
 use crate::ovf::{self, Envelope};
+use crate::ovf_package::Package;
+use crate::ovf_run::errors;
+use crate::storage::client_error;
 
 /// What the Import wizard's source names (`ImportWizard.ImportType`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,9 +28,8 @@ pub enum SourceKind {
         ova: bool,
         compressed: bool,
     },
-    /// A disk image: `.vhd`, `.vmdk`, and this console's raw images and
-    /// ISOs (`.img`, `.raw`, `.iso`), plus the formats it names to refuse
-    /// them (`.vhdx`, `.qcow2`, `.wim`).
+    /// A disk image: `.vhd`, `.vmdk`, `.vhdx`, `.qcow2`, raw images and ISOs
+    /// (`.img`, `.raw`, `.iso`), and `.wim`, named to be refused.
     Image,
     Unknown,
 }
@@ -55,48 +59,192 @@ pub fn source_kind(path: &str) -> SourceKind {
     SourceKind::Unknown
 }
 
-/// What a disk image file holds, as the source page needs it: the image,
-/// or the format that would need converting.
-pub fn inspect_image(path: &Path) -> std::io::Result<Result<Image, Unsupported>> {
-    let lower = path.to_string_lossy().to_lowercase();
-    // A name that says so is refused even when the content is unreadable.
-    for (ext, kind) in [
-        (".vhdx", Unsupported::Vhdx),
-        (".qcow2", Unsupported::Qcow2),
-        (".qcow", Unsupported::Qcow2),
-        (".wim", Unsupported::Wim),
-    ] {
-        if lower.ends_with(ext) {
-            return Ok(Err(kind));
-        }
-    }
-    Ok(match disk_image::inspect(path)? {
-        Image::Unsupported(kind) => Err(kind),
-        image => Ok(image),
-    })
+/// A disk of another hypervisor, converted while it is imported.
+#[derive(Debug, Clone)]
+pub struct ConvertedDisk {
+    /// The file, as the package names it.
+    pub file: String,
+    pub format: DiskFormat,
+    pub virtual_size: u64,
+    data: Arc<OnceLock<Option<u64>>>,
 }
 
-/// The first disk of the package that would need converting: (file,
-/// format).
-pub fn unconvertible_disk(package: &crate::ovf_package::Package) -> Option<(String, &'static str)> {
-    for f in &package.envelope.files {
-        let lower = f.href.to_lowercase();
-        if lower.ends_with(".mf") || lower.ends_with(".cert") || !package.has_file(&f.href) {
-            continue;
+impl ConvertedDisk {
+    /// Notes the disk and starts adding up its data, which reads the
+    /// image's tables, on a thread of its own.
+    fn new(file: &str, disk: Arc<dyn DiskReader>) -> Self {
+        let data = Arc::new(OnceLock::new());
+        let made = Self {
+            file: file.to_owned(),
+            format: disk.format(),
+            virtual_size: disk.virtual_size(),
+            data: data.clone(),
+        };
+        std::thread::spawn(move || {
+            let size = crate::disk::block_on(stored(&*disk));
+            let _ = data.set(size.ok().and_then(Result::ok));
+        });
+        made
+    }
+
+    /// The bytes the image holds data for: `None` while they are added up,
+    /// `Some(None)` when they cannot be.
+    pub fn data_size(&self) -> Option<Option<u64>> {
+        self.data.get().copied()
+    }
+}
+
+/// The bytes `disk` has data for.
+async fn stored(disk: &dyn DiskReader) -> Result<u64, DiskError> {
+    let (mut at, mut sum) = (0, 0);
+    while at < disk.virtual_size() {
+        let run = disk.run_at(at, disk.virtual_size() - at).await?;
+        at += run.len;
+        if run.allocated {
+            sum += run.len;
         }
+    }
+    Ok(sum)
+}
+
+/// A disk image file, as the source page needs it.
+#[derive(Debug, Clone)]
+pub struct ImageFile {
+    /// The size of the disk it holds.
+    pub virtual_size: u64,
+    pub file_size: u64,
+    /// When it is converted on its way.
+    pub converted: Option<ConvertedDisk>,
+}
+
+/// Looks at a disk image file. The error is one of [`errors`]'.
+pub fn inspect_image(path: &Path) -> xapi::Result<ImageFile> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = name.to_lowercase();
+    let unsupported =
+        |kind: Unsupported| client_error(errors::OVF_UNSUPPORTED_DISK, &[&name, kind.name()]);
+    // A name that says so is refused even when the content is unreadable.
+    if lower.ends_with(".wim") {
+        return Err(unsupported(Unsupported::Wim));
+    }
+    let file_error =
+        |e: std::io::Error| client_error(errors::OVF_FILE_ERROR, &[&name, &e.to_string()]);
+    match disk_image::inspect(path).map_err(file_error)? {
+        Image::Unsupported(kind) => Err(unsupported(kind)),
+        Image::Convertible(_) => {
+            let failed = |e: &DiskError| crate::disk_upload::disk_failure(&name, e);
+            let disk = crate::disk::block_on(crate::disk::open_file(path))
+                .map_err(file_error)?
+                .map_err(|e| failed(&e))?;
+            Ok(ImageFile {
+                virtual_size: disk.virtual_size(),
+                file_size: std::fs::metadata(path).map_err(file_error)?.len(),
+                converted: Some(ConvertedDisk::new(&name, disk)),
+            })
+        }
+        Image::Supported {
+            format,
+            virtual_size,
+            file_size,
+        } => {
+            // Raw bytes under the name of a format that has a signature:
+            // the file is damaged, or not what it says. The data file of a
+            // flat VMDK is the exception.
+            let signed = [".vhdx", ".qcow2", ".qcow", ".vmdk"]
+                .iter()
+                .any(|e| lower.ends_with(e));
+            if signed && format == ImageFormat::Raw && !lower.ends_with("-flat.vmdk") {
+                return Err(crate::disk_upload::disk_failure(
+                    &name,
+                    &DiskError::UnknownFormat,
+                ));
+            }
+            Ok(ImageFile {
+                virtual_size,
+                file_size,
+                converted: None,
+            })
+        }
+    }
+}
+
+/// The disk format a descriptor's `Disk@format` names.
+fn declared_format(uri: &str) -> Option<&'static str> {
+    let uri = uri.to_lowercase();
+    [
+        ("vmdk", "VMDK"),
+        ("vhdx", "VHDX"),
+        ("qcow", "qcow2"),
+        ("vhd", "VHD"),
+    ]
+    .iter()
+    .find(|(key, _)| uri.contains(key))
+    .map(|(_, name)| *name)
+}
+
+/// The descriptor's format and the file's, when they differ. A package that
+/// says VHD and holds a raw image is taken as it is.
+pub fn format_mismatch(declared: &str, image: &Image) -> Option<(&'static str, &'static str)> {
+    let declared = declared_format(declared)?;
+    let found = match image {
+        Image::Convertible(f) => f.name(),
+        Image::Supported {
+            format: ImageFormat::Vhd | ImageFormat::FixedVhd,
+            ..
+        } => "VHD",
+        Image::Supported {
+            format: ImageFormat::Iso,
+            ..
+        } => "ISO",
+        Image::Supported {
+            format: ImageFormat::Raw,
+            ..
+        } => "raw",
+        // Refused for what it is.
+        Image::Unsupported(_) => return None,
+    };
+    let differ = declared != found && (declared != "VHD" || matches!(image, Image::Convertible(_)));
+    differ.then_some((declared, found))
+}
+
+/// Looks at every disk of the package: the ones that are converted on their
+/// way, or the error (one of [`errors`]') of the first that cannot be
+/// imported. A compressed file is looked at once expanded, by the import.
+pub fn converted_disks(package: &Package) -> xapi::Result<Vec<ConvertedDisk>> {
+    let mut out = Vec::new();
+    for f in &package.envelope.files {
         if f.compression.is_some() {
-            // Looked at once expanded, by the import.
             continue;
         }
         let Ok(pf) = package.open_file(&f.href) else {
             continue;
         };
-        let mut file = pf.file;
-        if let Ok(Image::Unsupported(kind)) = disk_image::inspect_at(&mut file, pf.offset, pf.len) {
-            return Some((f.href.clone(), kind.name()));
+        // The other files (an ISO, the parts of a split VMDK) are not disks.
+        let Some(disk) = package
+            .envelope
+            .disks
+            .iter()
+            .find(|d| !d.file_ref.is_empty() && f.id.contains(&d.file_ref))
+        else {
+            continue;
+        };
+        let opened = crate::disk::block_on(crate::ovf_run::open_disk(
+            package,
+            &f.href,
+            &disk.format,
+            &package.path_of(&f.href),
+            pf.offset,
+            pf.len,
+        ))
+        .map_err(|e| client_error(errors::OVF_FILE_ERROR, &[&f.href, &e.to_string()]))?;
+        if let (DiskData::Reader(disk), _) = opened? {
+            out.push(ConvertedDisk::new(&f.href, disk));
         }
     }
-    None
+    Ok(out)
 }
 
 /// A disk row of the storage page.
@@ -364,5 +512,29 @@ mod tests {
             ..n[0].clone()
         };
         assert_eq!(default_network(&other, &offered), Some(ra));
+    }
+
+    #[test]
+    fn declared_and_found_formats() {
+        let raw = Image::Supported {
+            format: ImageFormat::Raw,
+            virtual_size: 512,
+            file_size: 512,
+        };
+        let vmdk = Image::Convertible(DiskFormat::Vmdk);
+        let uri = "http://www.vmware.com/interfaces/specifications/vmdk.html#streamOptimized";
+        assert_eq!(format_mismatch(uri, &vmdk), None);
+        assert_eq!(format_mismatch("", &vmdk), None);
+        assert_eq!(format_mismatch("urn:other", &raw), None);
+        assert_eq!(format_mismatch(ovf::VHD_FORMAT, &raw), None);
+        assert_eq!(format_mismatch(uri, &raw), Some(("VMDK", "raw")));
+        assert_eq!(
+            format_mismatch(ovf::VHD_FORMAT, &vmdk),
+            Some(("VHD", "VMDK"))
+        );
+        assert_eq!(
+            format_mismatch(uri, &Image::Convertible(DiskFormat::Qcow2)),
+            Some(("VMDK", "qcow2"))
+        );
     }
 }

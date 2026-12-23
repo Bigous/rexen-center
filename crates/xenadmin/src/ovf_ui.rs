@@ -19,8 +19,9 @@
 //!     Storage, Networking, Boot options (BIOS, UEFI, UEFI Secure Boot) and
 //!     Finish.
 //!
-//!   VMDK, VHDX, qcow2 and WIM disks are refused on the source page (no
-//!   converter, plan decision 12). The OS Fixup page is left out: its ISO
+//!   VMDK, VHDX and qcow2 disks are converted while they are sent: the
+//!   source page opens them, to say at once why one cannot be read, and the
+//!   summary shows their format, size and data. The OS Fixup page is left out: its ISO
 //!   is not shipped. Finish starts the import, followed in the Events
 //!   panel with its progress and Cancel, and closes the wizard, as the
 //!   original.
@@ -29,16 +30,16 @@ use std::path::Path;
 
 use egui::{Button, ComboBox, Context, DragValue, Grid, RichText, ScrollArea, TextEdit, Ui};
 use xapi::{Host, Network, Ref, Sr};
-use xen_core::disk_image::Image;
 use xen_core::ovf::{self, Envelope, Finding};
 use xen_core::ovf_package::{self, Package};
-use xen_core::ovf_rules::{self, DiskRow, ImageBoot, NicRow};
-use xen_core::ovf_run::{OvfExport, OvfImport, VmMapping};
+use xen_core::ovf_rules::{self, ConvertedDisk, DiskRow, ImageBoot, ImageFile, NicRow};
+use xen_core::ovf_run::{OvfExport, OvfImport, VmMapping, platform_template};
 use xen_core::rbac::{self, RbacCheck};
 use xen_core::xva as rules;
 use xen_core::{ActionRequest, AppState, BackendHandle, ConnectionId, ConnectionView};
 
 use crate::branding;
+use crate::disk_strings::{converted_disk, disk_strings};
 use crate::i18n::{self, fill};
 use crate::ops_ui::OpsUi;
 use crate::ovf_strings::ovf_strings;
@@ -288,6 +289,8 @@ pub struct OvfImportWizard {
     pub(crate) sr: Option<Ref<Sr>>,
     pub(crate) disks: Vec<(DiskRow, Option<Ref<Sr>>)>,
     pub(crate) nics: Vec<(NicRow, Option<Ref<Network>>)>,
+    /// The disks converted on their way.
+    pub(crate) converted: Vec<ConvertedDisk>,
     /// The connection the rows were made for.
     rows_for: Option<ConnectionId>,
     pub(crate) verify: bool,
@@ -323,6 +326,10 @@ fn finding_text(f: &Finding) -> String {
         Finding::NetworkNotConnected => o.warn_network.to_owned(),
         Finding::UnknownRequired(id, name) => fill(o.warn_required, &[("id", id), ("name", name)]),
         Finding::NoDiskLink(n) => fill(o.warn_disk_link, &[("name", n)]),
+        Finding::VmwareRequired(n) => fill(
+            disk_strings().warn_vmware_required,
+            &[("name", n), ("console", branding::PRODUCT_NAME)],
+        ),
     }
 }
 
@@ -347,6 +354,7 @@ impl OvfImportWizard {
             sr: None,
             disks: Vec::new(),
             nics: Vec::new(),
+            converted: Vec::new(),
             rows_for: None,
             verify: false,
             certificate: None,
@@ -377,12 +385,8 @@ impl OvfImportWizard {
         if package.envelope.systems.is_empty() {
             return Err(o.error_no_ovf.to_owned());
         }
-        if let Some((file, format)) = ovf_rules::unconvertible_disk(&package) {
-            return Err(fill(
-                o.error_vmdk_in_package,
-                &[("file", &file), ("format", format), ("console", console)],
-            ));
-        }
+        let converted =
+            ovf_rules::converted_disks(&package).map_err(|e| i18n::describe_xapi_error(&e))?;
         let stem = Path::new(path)
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
@@ -396,6 +400,7 @@ impl OvfImportWizard {
         let has_eula = !env.all_eulas().is_empty();
         let mut w = Self::new(Source::Package(Box::new(package)), path, target);
         w.systems = systems;
+        w.converted = converted;
         w.warnings = findings.iter().map(finding_text).collect();
         w.page = if has_eula {
             OvfPage::Eula
@@ -410,34 +415,25 @@ impl OvfImportWizard {
         path: &str,
         target: Option<(ConnectionId, Option<Ref<Host>>)>,
     ) -> Result<Self, String> {
-        let o = ovf_strings();
-        let found = ovf_rules::inspect_image(Path::new(path)).map_err(|e| {
+        let ImageFile {
+            virtual_size,
+            file_size,
+            converted,
+        } = ovf_rules::inspect_image(Path::new(path)).map_err(|e| {
             tracing::warn!(error = %e, "the image cannot be read");
-            o.error_not_valid_image.to_owned()
+            i18n::describe_xapi_error(&e)
         })?;
-        match found {
-            Ok(Image::Supported {
-                format: _,
-                virtual_size,
-                file_size,
-            }) if virtual_size > 0 => {
-                let mut w = Self::new(
-                    Source::Image {
-                        capacity: virtual_size,
-                        file_size,
-                    },
-                    path,
-                    target,
-                );
-                w.page = OvfPage::VmDefinition;
-                Ok(w)
-            }
-            Ok(_) => Err(o.error_not_valid_image.to_owned()),
-            Err(kind) => Err(fill(
-                o.error_needs_conversion,
-                &[("format", kind.name()), ("console", branding::PRODUCT_NAME)],
-            )),
+        if virtual_size == 0 {
+            return Err(ovf_strings().error_not_valid_image.to_owned());
         }
+        let source = Source::Image {
+            capacity: virtual_size,
+            file_size,
+        };
+        let mut w = Self::new(source, path, target);
+        w.converted = converted.into_iter().collect();
+        w.page = OvfPage::VmDefinition;
+        Ok(w)
     }
 
     fn package_ref(&self) -> Option<&Package> {
@@ -989,6 +985,29 @@ impl OvfImportWizard {
             for (i, (_, n)) in self.nics.iter().filter(|(r, _)| r.system == id).enumerate() {
                 rows.push((if i == 0 { nt.clone() } else { String::new() }, net_name(n)));
             }
+            // A VM of VMware's: how it starts and whose settings it takes.
+            let system = self.package_ref().and_then(|p| p.envelope.system(&id));
+            let template = system.and_then(|s| platform_template(&conn.model, s));
+            if let Some(t) = template {
+                let d = disk_strings();
+                let label = if several {
+                    fill(d.summary_vm_platform, &[("vm", &vm)])
+                } else {
+                    d.summary_platform.to_owned()
+                };
+                rows.push((label, t.name_label.clone()));
+            }
+        }
+        for (i, d) in self.converted.iter().enumerate() {
+            let label = disk_strings().summary_converted;
+            rows.push((
+                if i == 0 { label } else { "" }.to_owned(),
+                converted_disk(d),
+            ));
+        }
+        if self.converted.iter().any(|d| d.data_size().is_none()) {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
         }
         summary(ui, "ovf-import-summary", &rows);
         ui.add_space(8.0);

@@ -331,25 +331,31 @@ fn soap(
             in_order(spec, &["propSet", "objectSet"])?;
             let object = child(spec, "objectSet").ok_or_else(bad)?;
             in_order(object, &["obj", "skip", "selectSet"])?;
-            let select = child(object, "selectSet").ok_or_else(bad)?;
-            in_order(select, &["name", "type", "path", "skip", "selectSet"])?;
-            if xml::xsi_type(select) != "TraversalSpec"
-                || child_text(select, "path") != Some("view")
-            {
-                return Err(bad());
-            }
-            let view = child_text(object, "obj").ok_or_else(bad)?;
-            let types = session
-                .views
-                .get(view)
-                .ok_or("ManagedObjectNotFound")?
-                .clone();
+            let target = child_text(object, "obj").ok_or_else(bad)?;
+            // The objects of a view, or the one object itself.
+            let types = match child(object, "selectSet") {
+                Some(select) => {
+                    in_order(select, &["name", "type", "path", "skip", "selectSet"])?;
+                    if xml::xsi_type(select) != "TraversalSpec"
+                        || child_text(select, "path") != Some("view")
+                    {
+                        return Err(bad());
+                    }
+                    let types = session.views.get(target).ok_or("ManagedObjectNotFound")?;
+                    Some(types.clone())
+                }
+                None => None,
+            };
             let max = child(method, "options")
                 .and_then(|o| xml::child_number::<usize>(o, "maxObjects"))
                 .unwrap_or(usize::MAX);
             let mut objects = Vec::new();
             for object in state.inventory.objects() {
-                if !object.types.iter().any(|t| types.contains(*t)) {
+                let asked = match &types {
+                    Some(types) => object.types.iter().any(|t| types.contains(*t)),
+                    None => object.id == target,
+                };
+                if !asked {
                     continue;
                 }
                 let Some(wanted) = wanted_paths(spec, object.types)? else {
@@ -367,6 +373,9 @@ fn soap(
                 }
                 text.push_str("</objects>");
                 objects.push(text);
+            }
+            if types.is_none() && objects.is_empty() {
+                return Err("ManagedObjectNotFound".to_owned());
             }
             let size = max.min(state.page_size);
             Ok(next_page(session, &mut state.counter, objects, size))

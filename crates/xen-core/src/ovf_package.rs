@@ -21,6 +21,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::ova::{self, OvaEntry};
 use crate::ovf::Envelope;
@@ -112,6 +113,33 @@ impl PackageFile {
     pub fn reader(mut self) -> std::io::Result<std::io::Take<std::fs::File>> {
         self.file.seek(SeekFrom::Start(self.offset))?;
         Ok(self.file.take(self.len))
+    }
+}
+
+/// Finds the other files of a VMDK in its package
+/// ([`Package::extents_of`]).
+#[derive(Debug, Clone)]
+pub struct PackageExtents {
+    package: Package,
+    /// The folder of the descriptor, with its separator.
+    folder: String,
+}
+
+impl crate::disk::ExtentResolver for PackageExtents {
+    fn open_extent<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> crate::disk::BoxFuture<'a, std::io::Result<Arc<dyn crate::disk::ByteSource>>> {
+        let opened = self
+            .package
+            .open_file(&format!("{}{name}", self.folder))
+            .map_err(|e| match e {
+                PackageError::Missing(_) => std::io::ErrorKind::NotFound.into(),
+                e => std::io::Error::other(e),
+            })
+            .and_then(|f| crate::disk::FileSource::window(f.file, f.offset, f.len))
+            .map(|s| Arc::new(s) as Arc<dyn crate::disk::ByteSource>);
+        Box::pin(std::future::ready(opened))
     }
 }
 
@@ -308,6 +336,26 @@ impl Package {
                     len,
                 })
             }
+        }
+    }
+
+    /// The file on disk that holds `href`: its own, or the archive.
+    pub fn path_of(&self, href: &str) -> PathBuf {
+        match &self.layout {
+            Layout::Ova(p, _) => p.clone(),
+            // An absolute `href` replaces the folder.
+            Layout::Folder(d) => d.join(href),
+        }
+    }
+
+    /// The files next to `href`, for a VMDK kept in several.
+    pub fn extents_of(&self, href: &str) -> PackageExtents {
+        PackageExtents {
+            package: self.clone(),
+            folder: match href.rfind(['/', std::path::MAIN_SEPARATOR]) {
+                Some(i) => href[..=i].to_owned(),
+                None => String::new(),
+            },
         }
     }
 

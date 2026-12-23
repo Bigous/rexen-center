@@ -600,6 +600,11 @@ impl MockServer {
         self.state.db().xva.digests.get(vdi).cloned()
     }
 
+    /// The bytes of the last `import_raw_vdi` into a disk.
+    pub fn vdi_received(&self, vdi: &str) -> Option<u64> {
+        self.state.db().xva.received.get(vdi).copied()
+    }
+
     /// The largest piece of an import body the server read at once.
     pub fn largest_import_piece(&self) -> usize {
         self.state.db().xva.largest_piece

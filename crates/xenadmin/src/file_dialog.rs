@@ -180,7 +180,8 @@ pub fn import_filters() -> Vec<Filter> {
         Filter {
             name: s.filter_import_all,
             extensions: &[
-                "ovf", "ova", "gz", "vhd", "vmdk", "img", "raw", "iso", "xva",
+                "ovf", "ova", "gz", "vhd", "vmdk", "vhdx", "qcow2", "qcow", "img", "raw", "iso",
+                "xva",
             ],
         },
         Filter {
@@ -189,7 +190,7 @@ pub fn import_filters() -> Vec<Filter> {
         },
         Filter {
             name: s.filter_disk_images,
-            extensions: &["vhd", "vmdk", "img", "raw", "iso"],
+            extensions: &["vhd", "vmdk", "vhdx", "qcow2", "qcow", "img", "raw", "iso"],
         },
         Filter {
             name: s.filter_xva,

@@ -37,6 +37,7 @@ mod controls;
 mod cpm_strings;
 mod dev_strings;
 mod dev_ui;
+mod disk_strings;
 mod dr_strings;
 mod dr_ui;
 mod events;

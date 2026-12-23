@@ -978,7 +978,7 @@ fn mcp_approval_screenshot() {
 #[test]
 #[ignore = "writes screenshots to REXEN_SCREENSHOTS_DIR (mock server only)"]
 fn health_screenshots() {
-    use super::health::{POOL, loaded_lab, set_loads};
+    use super::health::{H2, POOL, loaded_lab, set_loads};
     use crate::health_strings::health_strings;
 
     let dir =
@@ -986,7 +986,8 @@ fn health_screenshots() {
     std::fs::create_dir_all(&dir).expect("the screenshot folder");
     let runtime = runtime();
     let server = runtime.block_on(MockServer::start_with_records(false, loaded_lab()));
-    set_loads(&runtime, &server);
+    runtime.block_on(server.serve_member(H2));
+    set_loads(&server);
     // A repository that lost its connection to one server, and a clock.
     let pbd = server
         .refs("pbd")

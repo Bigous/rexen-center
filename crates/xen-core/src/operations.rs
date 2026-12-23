@@ -710,6 +710,8 @@ pub enum OperationStep {
     ExpandingFile { file: String },
     /// OVF import: "Preparing VDI for '{disk}'...".
     PreparingVdi { disk: String },
+    /// A VMDK, VHDX or qcow2 disk is read to find its data.
+    ReadingDisk { file: String },
     /// OVF import: "Importing '{file}' ({index} of {count})...".
     ImportingDisk {
         file: String,

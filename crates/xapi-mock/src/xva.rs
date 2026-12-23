@@ -67,6 +67,8 @@ pub(crate) struct World {
     pub(crate) digests: HashMap<String, String>,
     /// The largest piece of an import body read at once.
     pub(crate) largest_piece: usize,
+    /// Disk → the bytes of its last import.
+    pub(crate) received: HashMap<String, u64>,
     /// Disk → its content, when an import, a snapshot or the test
     /// ([`MockServer::write_vdi`](crate::MockServer::write_vdi)) set it.
     pub(crate) contents: HashMap<String, crate::vhd::Content>,
@@ -87,6 +89,7 @@ impl Default for World {
             keep_half_imported: false,
             digests: HashMap::new(),
             largest_piece: 0,
+            received: HashMap::new(),
             contents: HashMap::new(),
             no_deltas: false,
         }

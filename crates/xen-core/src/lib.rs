@@ -38,7 +38,8 @@
 //!   import runs, call for call as the original's actions.
 //! * [`disk`]: readers of the disks of other hypervisors (VMDK, VHDX,
 //!   qcow2) and [`disk::vhd_stream`]: the dynamic VHD made of one while it
-//!   is uploaded.
+//!   is uploaded; [`disk_upload`]: sending a disk to a new VDI.
+//!   [`guest_os`]: the template closest to another hypervisor's guest.
 //! * [`migrate`]: the Migrate, Move and Copy VM wizard (destinations,
 //!   storage and network mappings, the feasibility checks);
 //!   [`migrate_run`]: `VM.migrate_send` across pools or with storage
@@ -85,9 +86,11 @@ pub mod devices;
 pub mod devices_run;
 pub mod disk;
 pub mod disk_image;
+pub mod disk_upload;
 pub mod dr;
 pub mod dr_run;
 pub mod format;
+pub mod guest_os;
 pub mod ha;
 pub mod ha_run;
 pub mod health;

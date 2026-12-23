@@ -148,6 +148,20 @@ pub async fn open_file(path: &std::path::Path) -> Result<Arc<dyn DiskReader>, Di
     open(Arc::new(file), &FolderExtents::new(folder)).await
 }
 
+/// Runs `work` to its end on a thread of its own, for callers outside of
+/// tokio (a window looking at a file).
+pub fn block_on<T: Send>(work: impl Future<Output = T> + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+                Ok(runtime.block_on(work))
+            })
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("reading the disk panicked")))
+    })
+}
+
 /// The bytes of `source` as a disk: a raw image, or the flat extent of a VMDK
 /// (`<name>-flat.vmdk`) without its descriptor.
 pub fn open_raw(source: Arc<dyn ByteSource>) -> Result<Arc<dyn DiskReader>, DiskError> {

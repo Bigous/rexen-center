@@ -393,6 +393,7 @@ pub fn describe_xapi_error_in(conn: Option<&ConnectionView>, error: &xapi::Error
             .or_else(|| crate::ha_strings::ha_error(code, params))
             .or_else(|| crate::xva_strings::xva_error(code, params))
             .or_else(|| crate::ovf_strings::ovf_error(code, params))
+            .or_else(|| crate::disk_strings::disk_error(code, params))
             .or_else(|| crate::cpm_strings::cpm_error(code, params))
             .or_else(|| crate::host_updates_strings::updates_error(code, params))
             .or_else(|| crate::backup_strings::backup_error(code, params))

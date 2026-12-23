@@ -2,7 +2,8 @@
 //! (EULAs, Advanced Options, the summary, the package written), the
 //! Import wizard on that OVA (EULA, location, storage, networks, the
 //! manifest check, the imported VM), on a disk image (VM definition, boot
-//! mode, the new VM) and the formats it refuses.
+//! mode, the new VM), the disks it refuses with their reason, and a qcow2
+//! disk and a vSphere package converted on their way.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,6 +13,7 @@ use egui_kittest::Harness;
 use super::provisioning::{catch_up, press, select_vm, shows};
 use super::xva::{open_menu, pool_window, succeeded, wait_end};
 use super::*;
+use crate::disk_strings::disk_problem;
 use crate::ovf_strings::ovf_strings;
 use crate::ovf_ui::OvfPage;
 use crate::xva_strings::xva_strings;
@@ -194,31 +196,36 @@ fn the_disk_image_import_wizard() {
     open_menu(&mut h, strings().menu_file);
     press(&mut h, x.menu_import);
 
-    // Formats that need converting are refused with a clear word.
-    for (name, magic, format) in [
-        ("a.vmdk", &b"KDMV"[..], "VMDK"),
-        ("a.vhdx", b"vhdxfile", "VHDX"),
-        ("a.qcow2", b"QFI\xfb", "qcow2"),
-    ] {
-        let p = dir.join(name);
-        let mut b = magic.to_vec();
-        b.resize(4096, 0);
-        std::fs::write(&p, b).unwrap();
-        h.state_mut().xva.import.as_mut().unwrap().path = p.display().to_string();
-        press(&mut h, n.next);
-        assert!(
-            shows(
-                &h,
-                &fill(
-                    o.error_needs_conversion,
-                    &[
-                        ("format", format),
-                        ("console", crate::branding::PRODUCT_NAME)
-                    ]
-                )
+    // A disk that cannot be read says why, on the source page.
+    std::fs::write(dir.join("bad.vhdx"), vec![7u8; 4096]).unwrap();
+    std::fs::write(dir.join("old.wim"), b"MSWIM\0\0\0").unwrap();
+    unpack("parent.vmdk", &dir);
+    unpack("backing.qcow2", &dir);
+    for (name, says) in [
+        (
+            "parent.vmdk",
+            disk_problem("parent.vmdk", "vmdk_parent", ""),
+        ),
+        (
+            "backing.qcow2",
+            disk_problem("backing.qcow2", "qcow2_backing", ""),
+        ),
+        ("bad.vhdx", disk_problem("bad.vhdx", "unknown_format", "")),
+        (
+            "old.wim",
+            fill(
+                o.err_unsupported_disk,
+                &[
+                    ("file", "old.wim"),
+                    ("format", "WIM"),
+                    ("console", crate::branding::PRODUCT_NAME),
+                ],
             ),
-            "{name}"
-        );
+        ),
+    ] {
+        h.state_mut().xva.import.as_mut().unwrap().path = dir.join(name).display().to_string();
+        press(&mut h, n.next);
+        assert!(shows(&h, &says), "{name}");
         assert_eq!(
             h.state().xva.import.as_ref().map(|w| w.page),
             Some(ImportPage::Source)
@@ -295,5 +302,149 @@ fn the_disk_image_import_wizard() {
         server.vdi_digest(vdi),
         Some(xapi_mock::vhd::content_digest(&raw))
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Unpacks a disk of `tests/fixtures/disks` into `dir`.
+fn unpack(name: &str, dir: &Path) -> PathBuf {
+    let packed = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/disks")
+        .join(format!("{name}.gz"));
+    let packed = std::fs::File::open(packed).unwrap();
+    let out = dir.join(name);
+    let mut to = std::fs::File::create(&out).unwrap();
+    std::io::copy(&mut flate2::read::GzDecoder::new(packed), &mut to).unwrap();
+    out
+}
+
+/// Goes from the source page to the summary with what the wizard proposes,
+/// waits for the data sizes, and starts the import.
+fn import_as_proposed(h: &mut Harness<'_, XenAdminApp>, path: &Path, name: Option<&str>) {
+    let x = xva_strings();
+    let n = crate::net_strings::net_strings();
+    let c = first_conn(h).unwrap().id;
+    h.state_mut().selection = Some(Selection::Pool(c, Ref::new("OpaqueRef:pool-0001")));
+    open_menu(h, strings().menu_file);
+    press(h, x.menu_import);
+    h.state_mut().xva.import.as_mut().unwrap().path = path.display().to_string();
+    press(h, n.next);
+    if let Some(name) = name {
+        assert_eq!(ovf_page(h), Some(OvfPage::VmDefinition));
+        h.state_mut().xva.import_ovf.as_mut().unwrap().vm_name = name.into();
+        settle(h);
+    }
+    for _ in 0..8 {
+        if ovf_page(h) == Some(OvfPage::Finish) {
+            break;
+        }
+        press(h, n.next);
+    }
+    assert_eq!(ovf_page(h), Some(OvfPage::Finish));
+    step_until(h, "the data is added up", |h| {
+        let w = h.state().xva.import_ovf.as_ref().unwrap();
+        w.converted.iter().all(|d| d.data_size().is_some())
+    });
+    h.state_mut().xva.import_ovf.as_mut().unwrap().start = false;
+    settle(h);
+}
+
+#[test]
+fn a_qcow2_disk_is_converted() {
+    let runtime = runtime();
+    let (server, mut h) = pool_window(&runtime);
+    let n = crate::net_strings::net_strings();
+    let dir = temp_dir();
+    let path = unpack("zstd.qcow2", &dir);
+    import_as_proposed(&mut h, &path, Some("from-kvm"));
+    let says = {
+        let w = h.state().xva.import_ovf.as_ref().unwrap();
+        crate::disk_strings::converted_disk(&w.converted[0])
+    };
+    assert!(
+        says.starts_with("zstd.qcow2: qcow2, disk of ") && says.ends_with(" of data"),
+        "{says}"
+    );
+    assert!(shows(&h, &says));
+    press(&mut h, n.finish);
+    assert!(succeeded(&wait_end(
+        &mut h,
+        "Import VM 'from-kvm' from Disk Image to 'Lab Pool'"
+    )));
+    let vdi = server
+        .refs("vdi")
+        .into_iter()
+        .find(|r| server.field("vdi", r, "name_label").unwrap() == "from-kvm")
+        .unwrap();
+    let disk = runtime.block_on(xen_core::disk::open_file(&path)).unwrap();
+    let raw = runtime
+        .block_on(disk.read_at(0, disk.virtual_size() as usize))
+        .unwrap();
+    assert_eq!(
+        server.vdi_digest(&vdi),
+        Some(xapi_mock::vhd::content_digest(&raw))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A folder with the vSphere fixture and its disks.
+pub(super) fn vsphere_folder(dir: &Path) -> PathBuf {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/ovf/vsphere.ovf");
+    let ovf = dir.join("files-01.ovf");
+    std::fs::copy(fixture, &ovf).unwrap();
+    let disk = unpack("stream.vmdk", dir);
+    for name in ["disk-1", "disk-10", "disk-3", "disk-4", "disk-5"] {
+        std::fs::copy(&disk, dir.join(format!("{name}.vmdk"))).unwrap();
+    }
+    ovf
+}
+
+#[test]
+fn a_vsphere_package_is_converted() {
+    let runtime = runtime();
+    let (server, mut h) = pool_window(&runtime);
+    let n = crate::net_strings::net_strings();
+    let d = crate::disk_strings::disk_strings();
+    let dir = temp_dir();
+    let ovf = vsphere_folder(&dir);
+    import_as_proposed(&mut h, &ovf, None);
+    assert!(shows(&h, d.summary_converted));
+    // The guest is a Windows: of the lab's templates none is close.
+    assert!(!shows(&h, d.summary_platform));
+    press(&mut h, n.finish);
+    assert!(succeeded(&wait_end(
+        &mut h,
+        "Import Appliance 'files-01' to 'Lab Pool'"
+    )));
+    let vm = server
+        .refs("vm")
+        .into_iter()
+        .find(|r| server.field("vm", r, "name_label").unwrap() == "files-01")
+        .unwrap();
+    let rec = server.record("vm", &vm).unwrap();
+    assert_eq!(rec["HVM_boot_params"]["firmware"], "uefi");
+    assert_eq!(rec["VBDs"].as_array().unwrap().len(), 6);
+
+    // One that marks an unknown VMware setting as required is refused.
+    let xml = std::fs::read_to_string(&ovf).unwrap().replace(
+        "<!-- more -->",
+        r#"<vmw:Config ovf:required="true" vmw:key="flag.x" vmw:value="1"/>"#,
+    );
+    let other = dir.join("other.ovf");
+    std::fs::write(&other, xml).unwrap();
+    open_menu(&mut h, strings().menu_file);
+    press(&mut h, xva_strings().menu_import);
+    h.state_mut().xva.import.as_mut().unwrap().path = other.display().to_string();
+    press(&mut h, n.next);
+    assert!(shows(
+        &h,
+        &fill(
+            d.warn_vmware_required,
+            &[
+                ("name", "flag.x"),
+                ("console", crate::branding::PRODUCT_NAME)
+            ]
+        )
+    ));
     std::fs::remove_dir_all(&dir).unwrap();
 }

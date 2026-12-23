@@ -160,9 +160,15 @@ async fn read_disk(disk: &dyn DiskReader, chunks: bool, at: u64, n: usize) -> By
 
 /// All the bytes of the VHD of `disk`.
 async fn vhd_of(disk: &Arc<dyn DiskReader>, scan_zeros: bool) -> Vec<u8> {
+    vhd_at_once(disk, scan_zeros, 1).await
+}
+
+/// The same, reading `at_once` blocks at a time.
+async fn vhd_at_once(disk: &Arc<dyn DiskReader>, scan_zeros: bool, at_once: usize) -> Vec<u8> {
     let options = VhdOptions {
         scan_zeros,
         uuid: *b"a test's own VHD",
+        at_once,
     };
     let plan = VhdPlan::new(&**disk, options, &|_| {}).await.unwrap();
     let len = plan.vhd_length();
@@ -256,6 +262,7 @@ fn the_vhd_of_every_fixture_holds_its_disk() {
                 assert_eq!(got, d.hex, "{}", d.name);
             }
             assert!(scanned.len() <= sparse.len());
+            assert!(vhd_at_once(&disk, true, 5).await == scanned, "{}", d.name);
             // Nearly all of the large disks is left out.
             if d.chunks {
                 assert!((sparse.len() as u64) < d.size / 100, "{}", d.name);
@@ -617,6 +624,7 @@ fn a_vhd_as_an_async_reader() {
         let options = VhdOptions {
             scan_zeros: false,
             uuid: *b"a test's own VHD",
+            at_once: 1,
         };
         let disk = open_fixture("stream.vmdk").await;
         let told = AtomicU64::new(0);
@@ -701,4 +709,64 @@ fn the_caches_are_bounded() {
     assert_eq!(c.bytes(), 500);
     c.put(1, 0, vec![0; 20].into());
     assert_eq!(c.bytes(), 20);
+}
+
+/// Many blocks are read at the same time, never more than asked for, and the
+/// VHD is the same.
+#[test]
+fn blocks_are_read_ahead() {
+    struct Slow {
+        reading: AtomicU64,
+        most: AtomicU64,
+    }
+    impl DiskReader for Slow {
+        fn virtual_size(&self) -> u64 {
+            40 << 20
+        }
+        fn format(&self) -> DiskFormat {
+            DiskFormat::Raw
+        }
+        fn run_at<'a>(&'a self, _: u64, max: u64) -> BoxFuture<'a, Result<Run, DiskError>> {
+            Box::pin(async move {
+                Ok(Run {
+                    len: max,
+                    allocated: true,
+                })
+            })
+        }
+        fn read_at<'a>(
+            &'a self,
+            offset: u64,
+            len: usize,
+        ) -> BoxFuture<'a, Result<Bytes, DiskError>> {
+            Box::pin(async move {
+                let now = self.reading.fetch_add(1, Ordering::SeqCst) + 1;
+                self.most.fetch_max(now, Ordering::SeqCst);
+                // The first blocks answer last.
+                let late = 20 - (offset >> 21).min(19);
+                tokio::time::sleep(Duration::from_millis(late)).await;
+                self.reading.fetch_sub(1, Ordering::SeqCst);
+                // Every third block is zeros.
+                let block = offset >> 21;
+                let byte = if block.is_multiple_of(3) {
+                    0
+                } else {
+                    block as u8
+                };
+                Ok(Bytes::from(vec![byte; len]))
+            })
+        }
+    }
+    run(async {
+        let slow = Arc::new(Slow {
+            reading: AtomicU64::new(0),
+            most: AtomicU64::new(0),
+        });
+        let disk: Arc<dyn DiskReader> = slow.clone();
+        let one = vhd_at_once(&disk, true, 1).await;
+        assert_eq!(slow.most.swap(0, Ordering::SeqCst), 1);
+        assert!(vhd_at_once(&disk, true, 4).await == one);
+        assert_eq!(slow.most.load(Ordering::SeqCst), 4);
+        assert_eq!(slow.reading.load(Ordering::SeqCst), 0);
+    });
 }

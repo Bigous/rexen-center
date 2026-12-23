@@ -6,7 +6,7 @@
 //! resources, `XenModel/Messages.resx` and `XenOvfApi/Messages.resx`),
 //! without the `&` access keys, `{0}` written as named placeholders. A few
 //! are this console's own, where it differs from the original (no file
-//! dialogs, no signing, no converter); each says so.
+//! dialogs, no signing); each says so.
 
 use crate::i18n::fill;
 use crate::locale::string_table;
@@ -59,9 +59,6 @@ string_table! {
     error_unknown_type = "Unknown file type.",
     error_encrypted = "The selected package is encrypted. {console} does not support import of encrypted OVF/OVA packages. Please select a different file.",
     error_not_valid_image = "The selected file is not a valid virtual hard disk image file.",
-    /// This console's own (plan decision 12: no converter).
-    error_needs_conversion = "The selected file is a {format} disk image. {console} does not convert disk images: convert it to VHD or raw first (for example with qemu-img), then import that file.",
-    error_vmdk_in_package = "The package holds {format} disks ({file}). {console} does not convert disk images: convert them to VHD first, then import the package.",
     error_no_ovf = "This appliance does not contain a valid OVF file.",
     error_file_missing_in_package = "Failed to find file {file} listed in the reference section.",
     error_ova_readonly = "You do not have write permission on the location provided. Read-write access is required to import this type of file.",
@@ -173,7 +170,8 @@ string_table! {
     err_manifest = "Manifest verification failed. {reason}",
     err_package = "The package could not be read: {reason}",
     err_file_missing = "File {file} not found",
-    err_unsupported_disk = "{file} is a {format} disk image, which {console} does not convert. Convert it to VHD or raw first.",
+    /// This console's own.
+    err_unsupported_disk = "{file} is a {format} disk image, which {console} does not read. Convert it to VHD or raw first.",
     err_sr_space = "SR '{sr}' does not have {size} of free space to import virtual disk {disk}.",
     err_no_sr = "The storage repository was not found and a default was not assigned.",
     err_file_error = "The file {file} could not be read: {reason}",
@@ -231,6 +229,10 @@ pub fn ovf_step(step: &xen_core::OperationStep) -> Option<String> {
         S::CreatingVm { vm } => fill(s.step_creating_vm, &[("vm", vm)]),
         S::AttachedCd => s.step_attached_cd.to_owned(),
         S::ExpandingFile { file } => fill(s.step_expanding, &[("file", file)]),
+        S::ReadingDisk { file } => fill(
+            crate::disk_strings::disk_strings().step_reading,
+            &[("file", file)],
+        ),
         S::PreparingVdi { disk } => fill(s.step_preparing_vdi, &[("disk", disk)]),
         S::ImportingDisk { file, index, count } => fill(
             s.step_importing_disk,

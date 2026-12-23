@@ -1490,7 +1490,12 @@ async fn fetch(
 
 /// Follows a transfer's task to its end, cancelling it first when the
 /// transfer broke and the server has not noticed.
-async fn end_task(shared: &Shared, s: &Session, task: &Ref<Task>, whole: bool) -> TaskOutcome {
+pub(crate) async fn end_task(
+    shared: &Shared,
+    s: &Session,
+    task: &Ref<Task>,
+    whole: bool,
+) -> TaskOutcome {
     if !whole
         && matches!(
             xapi::task::get_status(s, task).await,

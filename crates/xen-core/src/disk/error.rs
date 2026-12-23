@@ -77,6 +77,50 @@ impl DiskError {
     }
 }
 
+impl DiskError {
+    /// A stable name of the problem and its detail (a size, a file name, a
+    /// version; may be empty), for a window that words it itself.
+    pub fn key(&self) -> (&'static str, String) {
+        use UnsupportedDisk as U;
+        let none = String::new;
+        match self {
+            Self::Io(e) => ("io", e.to_string()),
+            Self::Corrupt(why) => ("corrupt", why.clone()),
+            Self::UnknownFormat => ("unknown_format", none()),
+            Self::MissingExtent(n) => ("missing_extent", n.clone()),
+            Self::BadExtentName(n) => ("bad_extent_name", n.clone()),
+            Self::Empty => ("empty", none()),
+            Self::TooLargeForVhd(size) => ("too_large", size.to_string()),
+            Self::OutOfRange => ("corrupt", self.to_string()),
+            Self::Unsupported(u) => match u {
+                U::SizeNotSectors(n) => ("size_not_sectors", n.to_string()),
+                U::VmdkSeSparse => ("vmdk_snapshot", "seSparse".into()),
+                U::VmdkVmfsSparse => ("vmdk_snapshot", "vmfsSparse".into()),
+                U::VmdkParent => ("vmdk_parent", none()),
+                U::VmdkPart => ("vmdk_part", none()),
+                U::VmdkDevice => ("vmdk_device", none()),
+                U::VmdkEncrypted => ("vmdk_encrypted", none()),
+                U::VhdxDifferencing => ("vhdx_differencing", none()),
+                U::VhdxNotClosed => ("vhdx_not_closed", none()),
+                U::Qcow2Backing => ("qcow2_backing", none()),
+                U::Qcow2Encrypted => ("qcow2_encrypted", none()),
+                U::Qcow2ExternalData => ("qcow2_external_data", none()),
+                U::Qcow2MarkedCorrupt => ("qcow2_marked_corrupt", none()),
+                // Details for whoever made the image.
+                U::VmdkVersion(_)
+                | U::VmdkCompression(_)
+                | U::VmdkExtentType(_)
+                | U::VhdxVersion(_)
+                | U::VhdxRequiredItem(_)
+                | U::Qcow2Version(_)
+                | U::Qcow2Compression(_)
+                | U::Qcow2ClusterSize(_)
+                | U::Qcow2Feature(_) => ("unsupported", u.to_string()),
+            },
+        }
+    }
+}
+
 impl From<UnsupportedDisk> for DiskError {
     fn from(u: UnsupportedDisk) -> Self {
         Self::Unsupported(u)

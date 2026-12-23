@@ -2,16 +2,19 @@
 //! last bytes, never from the whole of it.
 //!
 //! XAPI's `/import_raw_vdi` takes a VHD (`format=vhd`, fixed or dynamic) or
-//! raw bytes (`format=raw`: a raw image or an ISO). Nothing is converted
-//! here (plan decision 12, no external converter): VMDK, VHDX, qcow2 and WIM
-//! files are recognised only to be refused with a clear message, and so is
-//! a differencing VHD, which needs its parent.
+//! raw bytes (`format=raw`: a raw image or an ISO). VMDK, VHDX and qcow2
+//! disks are [`Image::Convertible`]: [`crate::disk`] reads them and
+//! [`crate::disk_upload`] sends them as a VHD. WIM files are recognised only
+//! to be refused with a clear message, and so is a differencing VHD, which
+//! needs its parent.
 //!
 //! [`fixed_vhd_footer`] writes the 512-byte footer of a fixed VHD, for tests
 //! and tools that make small images.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+use crate::disk::DiskFormat;
 
 /// The 512-byte VHD footer's cookie.
 const VHD_COOKIE: &[u8; 8] = b"conectix";
@@ -51,12 +54,9 @@ impl ImageFormat {
     }
 }
 
-/// A format this console does not convert (refused by the wizards).
+/// A format this console does not read (refused by the wizards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    Vmdk,
-    Vhdx,
-    Qcow2,
     Wim,
     /// A differencing VHD: its content needs its parent.
     DifferencingVhd,
@@ -66,9 +66,6 @@ impl Unsupported {
     /// The format's usual name.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Vmdk => "VMDK",
-            Self::Vhdx => "VHDX",
-            Self::Qcow2 => "qcow2",
             Self::Wim => "WIM",
             Self::DifferencingVhd => "differencing VHD",
         }
@@ -86,7 +83,9 @@ pub enum Image {
         virtual_size: u64,
         file_size: u64,
     },
-    /// A format that would need converting.
+    /// A disk of another hypervisor, read by [`crate::disk`].
+    Convertible(DiskFormat),
+    /// A format that is not read.
     Unsupported(Unsupported),
 }
 
@@ -190,14 +189,8 @@ pub fn inspect_at<F: Read + Seek>(f: &mut F, offset: u64, len: u64) -> std::io::
     let got = read_up_to(&mut f.take(len.min(512)), &mut head)?;
     let head = &head[..got];
     let starts = |magic: &[u8]| head.len() >= magic.len() && &head[..magic.len()] == magic;
-    if starts(b"KDMV") || starts(b"COWD") || starts(b"# Disk DescriptorFile") {
-        return Ok(Image::Unsupported(Unsupported::Vmdk));
-    }
-    if starts(b"vhdxfile") {
-        return Ok(Image::Unsupported(Unsupported::Vhdx));
-    }
-    if starts(b"QFI\xfb") {
-        return Ok(Image::Unsupported(Unsupported::Qcow2));
+    if let Some(format) = crate::disk::detect(head) {
+        return Ok(Image::Convertible(format));
     }
     if starts(b"MSWIM\0\0\0") {
         return Ok(Image::Unsupported(Unsupported::Wim));
@@ -493,17 +486,20 @@ mod tests {
     }
 
     #[test]
-    fn formats_that_need_converting_are_refused() {
-        for (magic, kind) in [
-            (&b"KDMV\x01\0\0\0"[..], Unsupported::Vmdk),
-            (b"# Disk DescriptorFile\n", Unsupported::Vmdk),
-            (b"vhdxfile", Unsupported::Vhdx),
-            (b"QFI\xfb\0\0\0\x03", Unsupported::Qcow2),
-            (b"MSWIM\0\0\0", Unsupported::Wim),
+    fn other_hypervisors_disks_are_recognised() {
+        for (magic, image) in [
+            (&b"KDMV\x01\0\0\0"[..], Image::Convertible(DiskFormat::Vmdk)),
+            (
+                b"# Disk DescriptorFile\n",
+                Image::Convertible(DiskFormat::Vmdk),
+            ),
+            (b"vhdxfile", Image::Convertible(DiskFormat::Vhdx)),
+            (b"QFI\xfb\0\0\0\x03", Image::Convertible(DiskFormat::Qcow2)),
+            (b"MSWIM\0\0\0", Image::Unsupported(Unsupported::Wim)),
         ] {
             let mut b = magic.to_vec();
             b.resize(8192, 0);
-            assert_eq!(inspect(&temp("x", &b)).unwrap(), Image::Unsupported(kind));
+            assert_eq!(inspect(&temp("x", &b)).unwrap(), image);
         }
         let mut diff = fixed_vhd_footer(1 << 20, [2; 16]);
         diff[60..64].copy_from_slice(&4u32.to_be_bytes());

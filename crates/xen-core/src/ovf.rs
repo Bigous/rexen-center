@@ -104,6 +104,8 @@ pub struct Rasd {
     pub parent: String,
     /// `ovf:required` (default true).
     pub required: bool,
+    /// `vmw:CoresPerSocket` of a CPU item.
+    pub cores_per_socket: Option<u64>,
 }
 
 impl Rasd {
@@ -135,6 +137,16 @@ impl Rasd {
         ) && !["COM", "FLOPPY", "ISO", "DISPLAY"]
             .iter()
             .any(|w| self.caption.to_uppercase().contains(w))
+            && !self.is_storage_controller()
+    }
+
+    /// A SATA or NVMe controller, which VMware and VirtualBox write as
+    /// "other storage", the type of some disks.
+    fn is_storage_controller(&self) -> bool {
+        let kind = self.resource_sub_type.to_lowercase();
+        self.resource_type == resource::OTHER_STORAGE
+            && self.host_resource.is_empty()
+            && ["sata", "ahci", "nvme"].iter().any(|k| kind.contains(k))
     }
 
     pub fn is_cd(&self) -> bool {
@@ -162,6 +174,8 @@ pub struct Hardware {
     pub items: Vec<Rasd>,
     /// `xenovf:VirtualSystemOtherConfigurationData`: name, value, info.
     pub other_config: Vec<(String, String, String)>,
+    /// `vmw:Config`: key, value.
+    pub vmw_config: Vec<(String, String)>,
 }
 
 /// `VirtualSystem`.
@@ -173,6 +187,10 @@ pub struct VirtualSystem {
     pub os_id: Option<u32>,
     pub os_info: String,
     pub os_description: String,
+    /// `vmw:osType`: VMware's guest OS identifier.
+    pub vmw_os_type: String,
+    /// `AnnotationSection`: what the VM is for.
+    pub annotation: String,
     pub hardware: Vec<Hardware>,
     pub eulas: Vec<String>,
 }
@@ -193,6 +211,9 @@ pub struct Envelope {
     pub eulas: Vec<String>,
     /// A `SecuritySection`: the package is encrypted.
     pub encrypted: bool,
+    /// VMware's own elements marked `required="true"` that this console
+    /// does not know: their key, else their name.
+    pub vmw_required: Vec<String>,
 }
 
 /// Why a descriptor could not be read.
@@ -297,7 +318,15 @@ fn parse_rasd(n: Node<'_, '_>) -> Rasd {
         address_on_parent: field("AddressOnParent"),
         parent: field("Parent"),
         required: attr(n, "required").is_none_or(|v| v != "false" && v != "0"),
+        cores_per_socket: number("CoresPerSocket"),
     }
+}
+
+/// Whether `n` is one of VMware's own elements.
+fn is_vmware(n: Node<'_, '_>) -> bool {
+    n.tag_name()
+        .namespace()
+        .is_some_and(|ns| ns.to_lowercase().contains("vmware.com"))
 }
 
 fn parse_hardware(n: Node<'_, '_>) -> Hardware {
@@ -327,6 +356,10 @@ fn parse_hardware(n: Node<'_, '_>) -> Hardware {
                 };
                 hw.other_config.push((name, value, text(child(c, "Info"))));
             }
+            "Config" if is_vmware(c) => hw.vmw_config.push((
+                attr(c, "key").unwrap_or_default(),
+                attr(c, "value").unwrap_or_default(),
+            )),
             _ => {}
         }
     }
@@ -342,6 +375,8 @@ fn parse_system(n: Node<'_, '_>) -> VirtualSystem {
         os_id: os.and_then(|o| attr(o, "id")).and_then(|i| i.parse().ok()),
         os_info: text(os.and_then(|o| child(o, "Info"))),
         os_description: text(os.and_then(|o| child(o, "Description"))),
+        annotation: text(child(n, "AnnotationSection").and_then(|a| child(a, "Annotation"))),
+        vmw_os_type: os.and_then(|o| attr(o, "osType")).unwrap_or_default(),
         hardware: children(n, "VirtualHardwareSection")
             .map(parse_hardware)
             .collect(),
@@ -437,6 +472,17 @@ impl Envelope {
                 "SecuritySection" => env.encrypted = true,
                 _ => {}
             }
+            if is_vmware(section)
+                && attr(section, "required").is_some_and(|r| r == "true" || r == "1")
+            {
+                let name = section.tag_name().name();
+                let key = attr(section, "key").unwrap_or_else(|| name.to_owned());
+                let known = name == "CoresPerSocket"
+                    || (name == "Config" && VMW_CONFIG.contains(&key.as_str()));
+                if !known {
+                    env.vmw_required.push(key);
+                }
+            }
         }
         collect_systems(root, &mut env);
         Ok(env)
@@ -464,15 +510,22 @@ impl Envelope {
             .first()
             .or(Some(&rasd.instance_id).filter(|i| !i.is_empty()))
             .or(rasd.connection.first())?;
-        let disk = self
-            .disks
-            .iter()
-            .filter(|d| !d.disk_id.is_empty())
-            .find(|d| reference.contains(&d.disk_id))?;
+        // The very disk first: `vmdisk1` is in `ovf:/disk/vmdisk10` too.
+        let id = reference.rsplit('/').next().unwrap_or(reference);
+        let named = || self.disks.iter().filter(|d| !d.disk_id.is_empty());
+        let disk = named()
+            .find(|d| d.disk_id == id)
+            .or_else(|| named().find(|d| reference.contains(&d.disk_id)))?;
         let file = self
             .files
             .iter()
-            .find(|f| !disk.file_ref.is_empty() && f.id.contains(&disk.file_ref))?;
+            .filter(|_| !disk.file_ref.is_empty())
+            .find(|f| f.id == disk.file_ref)
+            .or_else(|| {
+                self.files
+                    .iter()
+                    .find(|f| !disk.file_ref.is_empty() && f.id.contains(&disk.file_ref))
+            })?;
         Some((disk, file))
     }
 }
@@ -621,6 +674,102 @@ pub fn split_pairs(s: &str) -> HashMap<String, String> {
     m
 }
 
+/// The `vmw:Config` keys this console reads.
+const VMW_CONFIG: &[&str] = &["firmware", "bootOptions.efiSecureBootEnabled"];
+
+/// What VMware's items say of a system beyond the standard ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VmwareSettings {
+    /// `firmware` = `efi`.
+    pub uefi: bool,
+    /// `bootOptions.efiSecureBootEnabled` (with UEFI only).
+    pub secure_boot: bool,
+    /// Cores per socket, when it divides the number of vCPUs.
+    pub cores_per_socket: Option<u64>,
+}
+
+/// Whether a system was described by VMware.
+pub fn is_vmware_system(hw: &Hardware) -> bool {
+    hw.vssd
+        .system_type
+        .split_whitespace()
+        .any(|t| t.to_lowercase().starts_with("vmx-"))
+}
+
+/// VMware's settings of a system.
+pub fn vmware_settings(hw: &Hardware) -> VmwareSettings {
+    let config = |key: &str| {
+        hw.vmw_config
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.trim().to_lowercase())
+    };
+    let uefi = config("firmware").as_deref() == Some("efi");
+    let cpus = vm_hardware(hw).vcpus_max as u64;
+    VmwareSettings {
+        uefi,
+        secure_boot: uefi && config("bootOptions.efiSecureBootEnabled").as_deref() == Some("true"),
+        cores_per_socket: hw
+            .items
+            .iter()
+            .find(|r| r.resource_type == resource::CPU)
+            .and_then(|r| r.cores_per_socket)
+            .filter(|n| *n > 0 && cpus.is_multiple_of(*n)),
+    }
+}
+
+/// The items of a system in the order they are made, each with the device
+/// it asks for.
+///
+/// VMware and VirtualBox give a disk's place on its controller, so that two
+/// disks may both be number 0. Theirs are numbered through instead: VMware's
+/// SCSI disks first, then IDE, SATA and NVMe, each by controller and place;
+/// VirtualBox's by the controllers' order in the descriptor. The disks take
+/// the devices 0, 1, 2, 4…; 3 is left to the DVD drive.
+pub fn items_in_order(hw: &Hardware) -> Vec<(&Rasd, Option<String>)> {
+    let vmware = is_vmware_system(hw);
+    let virtualbox = hw.vssd.system_type.to_lowercase().contains("virtualbox");
+    if !vmware && !virtualbox {
+        return hw.items.iter().map(|r| (r, wanted_device(r))).collect();
+    }
+    let place = |r: &Rasd| -> (usize, u64, usize, u64) {
+        let parent = hw
+            .items
+            .iter()
+            .position(|c| !r.parent.is_empty() && c.instance_id == r.parent);
+        let kind = match parent.map(|p| &hw.items[p]) {
+            _ if virtualbox => 0,
+            Some(c) if c.resource_type == resource::SCSI => 0,
+            Some(c) if c.resource_type == resource::IDE => 1,
+            Some(c) if c.resource_sub_type.to_lowercase().contains("nvme") => 3,
+            Some(_) => 2,
+            None => 4,
+        };
+        let bus = parent
+            .filter(|_| vmware)
+            .and_then(|p| hw.items[p].address.parse().ok())
+            .unwrap_or(0);
+        (
+            kind,
+            bus,
+            parent.unwrap_or(usize::MAX),
+            r.address_on_parent.parse().unwrap_or(u64::MAX),
+        )
+    };
+    let mut disks: Vec<&Rasd> = hw.items.iter().filter(|r| r.is_disk()).collect();
+    disks.sort_by_key(|r| place(r));
+    let mut out: Vec<(&Rasd, Option<String>)> = disks
+        .into_iter()
+        .enumerate()
+        .map(|(n, r)| (r, Some(if n < 3 { n } else { n + 1 }.to_string())))
+        .collect();
+    out.extend(hw.items.iter().filter(|r| !r.is_disk()).map(|r| {
+        let device = r.is_cd().then(|| "3".to_owned());
+        (r, device.or_else(|| wanted_device(r)))
+    }));
+    out
+}
+
 /// The device an item asks for: its connection's `device=`, else its
 /// `AddressOnParent`.
 pub fn wanted_device(r: &Rasd) -> Option<String> {
@@ -628,8 +777,8 @@ pub fn wanted_device(r: &Rasd) -> Option<String> {
         .or_else(|| Some(r.address_on_parent.clone()).filter(|a| !a.is_empty()))
 }
 
-/// `SetIfDeviceIsBootable`.
-pub fn disk_bootable(env: &Envelope, r: &Rasd) -> bool {
+/// `SetIfDeviceIsBootable`; `device` is the one [`items_in_order`] gave.
+pub fn disk_bootable(env: &Envelope, r: &Rasd, device: Option<&str>) -> bool {
     if let Some(b) = r.connection_value("bootable") {
         return b == "true";
     }
@@ -638,7 +787,7 @@ pub fn disk_bootable(env: &Envelope, r: &Rasd) -> bool {
     {
         return b;
     }
-    r.address_on_parent == "0" || r.connection_value("device").as_deref() == Some("0")
+    device == Some("0")
 }
 
 /// A MAC written without separators gets its colons.
@@ -676,12 +825,17 @@ pub enum Finding {
     NetworkNotConnected,
     UnknownRequired(String, String),
     NoDiskLink(String),
+    /// An item of VMware's marked required that this console does not know.
+    VmwareRequired(String),
 }
 
 impl Finding {
     /// A hard failure (the package cannot be imported).
     pub fn is_error(&self) -> bool {
-        matches!(self, Self::NoDescriptor | Self::MissingFile(_))
+        matches!(
+            self,
+            Self::NoDescriptor | Self::MissingFile(_) | Self::VmwareRequired(_)
+        )
     }
 }
 
@@ -691,7 +845,7 @@ const VERSIONS: &[&str] = &[
 ];
 const EXTENSIONS: &[&str] = &[
     ".vhd", ".pvp", ".vmdk", ".mf", ".cert", ".xva", ".ovf", ".wim", ".vdi", ".sdi", ".iso", ".gz",
-    ".img", ".raw",
+    ".img", ".raw", ".vhdx", ".qcow2", ".qcow",
 ];
 const SYSTEM_TYPES: &[&str] = &[
     "xen-3.0-unknown",
@@ -704,16 +858,19 @@ const SYSTEM_TYPES: &[&str] = &[
     "hvm-3.0-x64",
     "hvm-3.0-hvm",
     "301",
-    "vmx-4",
-    "vmx-04",
-    "vmx-6",
-    "vmx-06",
-    "vmx-7",
-    "vmx-07",
     "dmtf:xen:pv",
     "dmtf:xen:hvm",
-    "virtualbox-2.2",
 ];
+
+/// A virtual hardware type this console knows: the original's list, and any
+/// version of VMware's (`vmx-19`) and VirtualBox's (`virtualbox-2.2`).
+fn known_system_type(t: &str) -> bool {
+    let t = t.to_lowercase();
+    SYSTEM_TYPES.contains(&t.as_str())
+        || t.strip_prefix("vmx-")
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+        || t.starts_with("virtualbox-")
+}
 /// `Properties.Settings.MaxVCPUs`-like ceiling of the original's check.
 const MAX_VCPUS: u64 = 64;
 
@@ -741,10 +898,16 @@ pub fn validate(env: &Envelope, has_file: &dyn Fn(&str) -> bool) -> Vec<Finding>
             out.push(Finding::UnsupportedExtension(f.href.clone()));
         }
     }
+    out.extend(
+        env.vmw_required
+            .iter()
+            .cloned()
+            .map(Finding::VmwareRequired),
+    );
     for s in &env.systems {
         for hw in &s.hardware {
             for t in hw.vssd.system_type.split_whitespace() {
-                if !SYSTEM_TYPES.contains(&t.to_lowercase().as_str()) {
+                if !known_system_type(t) {
                     out.push(Finding::UnexpectedHardware(t.to_owned()));
                 }
             }
@@ -1383,7 +1546,7 @@ mod tests {
         let disk = hw.items.iter().find(|r| r.is_disk()).unwrap();
         assert_eq!(env.disk_of(disk).unwrap().1.href, "u1.vhd");
         assert_eq!(wanted_device(disk).as_deref(), Some("0"));
-        assert!(disk_bootable(&env, disk));
+        assert!(disk_bootable(&env, disk, wanted_device(disk).as_deref()));
         let cd = hw.items.iter().find(|r| r.is_cd()).unwrap();
         assert!(!cd.required);
         assert_eq!(wanted_device(cd).as_deref(), Some("3"));
@@ -1447,7 +1610,7 @@ mod tests {
         let disk = hw.items.iter().find(|r| r.is_disk()).unwrap();
         let (d, f) = env.disk_of(disk).unwrap();
         assert_eq!((d.capacity, f.href.as_str()), (8 << 30, "disk1.vmdk"));
-        assert!(disk_bootable(&env, disk));
+        assert!(disk_bootable(&env, disk, wanted_device(disk).as_deref()));
         assert!(validate(&env, &|_| true).is_empty());
     }
 
@@ -1493,11 +1656,103 @@ mod tests {
         );
         let disk = hw.items.iter().find(|r| r.is_disk()).unwrap();
         assert_eq!(env.disk_of(disk).unwrap().1.href, "/tmp/a.vhd");
-        assert!(disk_bootable(&env, disk));
+        assert!(disk_bootable(&env, disk, wanted_device(disk).as_deref()));
         assert!(
             h.other_config
                 .iter()
                 .any(|(k, v)| k == "hvm_boot_params" && v == "order=dc;firmware=uefi;")
         );
+    }
+
+    /// A descriptor as vSphere writes one, cut to what matters.
+    const VSPHERE: &str = include_str!("../../../tests/fixtures/ovf/vsphere.ovf");
+
+    #[test]
+    fn a_vsphere_descriptor() {
+        let env = Envelope::parse(VSPHERE).unwrap();
+        // As in the exports: no version.
+        assert_eq!(validate(&env, &|_| true), [Finding::NoVersion]);
+        let sys = &env.systems[0];
+        assert_eq!(sys.vmw_os_type, "windows2019srv_64Guest");
+        assert_eq!(sys.annotation, "The file server");
+        let hw = hardware(sys).unwrap();
+        assert!(is_vmware_system(hw));
+        assert_eq!(
+            vmware_settings(hw),
+            VmwareSettings {
+                uefi: true,
+                secure_boot: true,
+                cores_per_socket: Some(2),
+            }
+        );
+        let h = vm_hardware(hw);
+        assert_eq!((h.vcpus_max, h.memory), (4, 4 << 30));
+        // SCSI 0:0, SCSI 0:1, SCSI 1:0, SATA 0:1, NVMe 0:0, whatever their
+        // order in the file; the controllers are not disks.
+        let order: Vec<(&str, Option<String>)> = items_in_order(hw)
+            .into_iter()
+            .filter(|(r, _)| r.is_disk() || r.is_cd())
+            .map(|(r, d)| (r.element_name.as_str(), d))
+            .collect();
+        let want = [
+            ("Hard disk 1", "0"),
+            ("Hard disk 2", "1"),
+            ("Hard disk 3", "2"),
+            ("Hard disk 4", "4"),
+            ("Hard disk 5", "5"),
+            ("CD/DVD drive 1", "3"),
+        ]
+        .map(|(n, d)| (n, Some(d.to_owned())));
+        assert_eq!(order, want);
+        // `vmdisk1` is not `vmdisk10`.
+        for (r, _) in items_in_order(hw) {
+            if r.element_name == "Hard disk 2" {
+                assert_eq!(env.disk_of(r).unwrap().1.href, "disk-10.vmdk");
+            }
+        }
+    }
+
+    #[test]
+    fn vmwares_required_items_are_a_failure_only_when_unknown() {
+        let with = |item: &str| {
+            let xml = VSPHERE.replace("<!-- more -->", item);
+            let mut found = validate(&Envelope::parse(&xml).unwrap(), &|_| true);
+            found.retain(|f| *f != Finding::NoVersion);
+            found
+        };
+        assert_eq!(
+            with(
+                r#"<vmw:Config ovf:required="false" vmw:key="nestedHVEnabled" vmw:value="true"/>"#
+            ),
+            []
+        );
+        assert_eq!(
+            with(r#"<vmw:ExtraConfig vmw:key="a.b" vmw:value="1"/>"#),
+            []
+        );
+        assert_eq!(
+            with(r#"<vmw:Config ovf:required="true" vmw:key="firmware" vmw:value="efi"/>"#),
+            []
+        );
+        let f = with(r#"<vmw:Config ovf:required="true" vmw:key="flag.x" vmw:value="1"/>"#);
+        assert_eq!(f, [Finding::VmwareRequired("flag.x".into())]);
+        assert!(f[0].is_error());
+    }
+
+    #[test]
+    fn hardware_types() {
+        for t in [
+            "vmx-19",
+            "vmx-04",
+            "VMX-21",
+            "virtualbox-6.1",
+            "301",
+            "xen-3.0-x64",
+        ] {
+            assert!(known_system_type(t), "{t}");
+        }
+        for t in ["vmx-", "vmx-a", "qemu"] {
+            assert!(!known_system_type(t), "{t}");
+        }
     }
 }

@@ -322,3 +322,29 @@ async fn malformed_answers_are_errors() {
         Err(Error::SessionExpired)
     ));
 }
+
+#[tokio::test]
+async fn the_state_of_one_vm_is_looked_at_again() {
+    let (server, client) = started(MockInventory::esxi_lab()).await;
+    let vms = client.inventory().await.unwrap().vms;
+    let web = vms.iter().find(|v| v.name == "web").unwrap();
+    assert_eq!(client.check(&web.moref).await.unwrap(), []);
+    server.change(|i| {
+        i.change_vm(&web.moref, |v| {
+            v.power_state = PowerState::On;
+            v.has_snapshots = true;
+        });
+    });
+    assert_eq!(
+        client.check(&web.moref).await.unwrap(),
+        [Ineligible::PoweredOn, Ineligible::HasSnapshots]
+    );
+    // Gone meanwhile.
+    let e = client.check("9999").await.unwrap_err();
+    assert!(
+        matches!(&e, Error::Fault { kind, .. } if kind == "ManagedObjectNotFound"),
+        "{e:?}"
+    );
+    assert!(server.changing_calls().is_empty());
+    client.logout().await.unwrap();
+}

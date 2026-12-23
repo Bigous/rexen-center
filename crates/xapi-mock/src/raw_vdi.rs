@@ -409,6 +409,7 @@ pub(crate) async fn import(
             r.insert("physical_utilisation".into(), json!(used.min(capacity)));
         });
         db.xva.contents.insert(vdi.clone(), content);
+        db.xva.received.insert(vdi.clone(), received);
         match failure {
             Some((code, why)) => {
                 if task_pending(&db, &task) {

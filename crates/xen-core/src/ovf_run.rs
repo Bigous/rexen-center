@@ -26,8 +26,12 @@
 //!   &format=vhd|raw` with a task `import_raw_vdi_task`, `VBD.create`).
 //!   A dynamic VHD is sent as VHD; a fixed VHD, a raw image or an ISO as
 //!   raw bytes (a fixed VHD's footer left out); a gzipped file is expanded
-//!   next to the package first. VMDK, VHDX, qcow2 and WIM files are refused
-//!   (no converter). A disk image import is the same with the envelope the
+//!   next to the package first. A VMDK, VHDX or qcow2 disk is read and sent
+//!   as a dynamic VHD made on the way ([`crate::disk_upload`]); its format
+//!   is the descriptor's, checked against the file. WIM files are refused.
+//!   A package written by VMware also gives its firmware, Secure Boot and
+//!   cores per socket, and the platform settings of the closest template
+//!   ([`crate::guest_os`]). A disk image import is the same with the envelope the
 //!   wizard made of the image. A package import first makes a vApp
 //!   (`VM_appliance.create`) named after the package, and each VM joins
 //!   it with the start order and delays of the package's StartupSection
@@ -41,15 +45,15 @@ use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::io::AsyncReadExt;
 use xapi::{
     DomainType, Host, Network, OnCrashBehaviour, OnNormalExit, OnSoftrebootBehavior, Ref, Session,
-    Sr, Task, TaskStatusType, Vdi, VdiType, Vm, VmPowerState, VmRecord,
+    Sr, Task, TaskStatusType, Vdi, Vm, VmPowerState, VmRecord,
 };
 
 use crate::actions::{ActionRequest, VmAction};
 use crate::backend::{Command, ConnectionId, OperationId, Shared};
-use crate::disk_image::{self, Image, ImageFormat};
+use crate::disk_image::{self, Image};
+use crate::disk_upload::{DiskData, NewDisk, UploadEvent, Uploader};
 use crate::operations::{OperationStep, Span, TaskOutcome, run_task_result};
 use crate::ova::TarWriter;
 use crate::ovf::{self, Envelope, ExportedDisk, ExportedVm, Rasd};
@@ -73,8 +77,15 @@ pub mod errors {
     pub const OVF_PACKAGE: &str = "XENADMIN_OVF_PACKAGE";
     /// "File {0} not found"
     pub const OVF_FILE_MISSING: &str = "XENADMIN_OVF_FILE_MISSING";
-    /// A disk format that needs converting; params: the file, the format.
+    /// A disk format this console does not read; params: the file, the
+    /// format.
     pub const OVF_UNSUPPORTED_DISK: &str = "XENADMIN_OVF_UNSUPPORTED_DISK";
+    /// A VMDK, VHDX or qcow2 disk cannot be read; params: the file, the
+    /// problem ([`crate::disk::DiskError::key`]), its detail.
+    pub const DISK_UNREADABLE: &str = "XENADMIN_DISK_UNREADABLE";
+    /// The descriptor names another format than the file has; params: the
+    /// file, the descriptor's format, the file's.
+    pub const OVF_DISK_FORMAT: &str = "XENADMIN_OVF_DISK_FORMAT";
     /// "SR '{0}' does not have {1} of free space to import virtual disk {2}."
     pub const OVF_SR_SPACE: &str = "XENADMIN_OVF_SR_SPACE";
     /// "The storage repository was not found and a default was not
@@ -1064,25 +1075,108 @@ pub fn package_name(path: &str) -> String {
         .unwrap_or(file)
 }
 
-/// A disk to upload: where its bytes are, how many, in which format.
+/// A disk to upload.
 struct Upload {
-    file: PathBuf,
-    offset: u64,
-    length: u64,
-    format: ImageFormat,
+    data: DiskData,
     virtual_size: u64,
     /// A temporary expanded copy, removed afterwards.
-    temporary: bool,
+    temporary: Option<PathBuf>,
 }
 
 /// Opens the disk file `href` of the package, expanding a gzipped one
-/// first, and looks at what it holds.
-fn prepare_disk(
+/// first, and looks at what it holds. `format` is the descriptor's.
+async fn prepare_disk(
+    package: &Package,
+    href: &str,
+    gz: bool,
+    format: &str,
+    cancel: &Arc<CancelFlag>,
+) -> Result<Upload, TaskOutcome> {
+    let (file, offset, len, temporary) = {
+        let (p, h, c) = (package.clone(), href.to_owned(), cancel.clone());
+        tokio::task::spawn_blocking(move || locate_disk(&p, &h, gz, &c))
+            .await
+            .unwrap_or(Err(TaskOutcome::Cancelled))?
+    };
+    let opened = open_disk(package, href, format, &file, offset, len).await;
+    let temporary = temporary.then_some(file);
+    match opened {
+        Ok((data, virtual_size)) => Ok(Upload {
+            data,
+            virtual_size,
+            temporary,
+        }),
+        Err(e) => {
+            if let Some(copy) = temporary {
+                let _ = std::fs::remove_file(copy);
+            }
+            Err(TaskOutcome::Failed(e))
+        }
+    }
+}
+
+/// What the `len` bytes at `offset` of `file` are, and the size of the disk
+/// they hold.
+pub(crate) async fn open_disk(
+    package: &Package,
+    href: &str,
+    format: &str,
+    file: &Path,
+    offset: u64,
+    len: u64,
+) -> xapi::Result<(DiskData, u64)> {
+    // An image is named by its whole path.
+    let name = href.rsplit(['/', std::path::MAIN_SEPARATOR]).next();
+    let name = name.unwrap_or(href);
+    let file_error =
+        |e: std::io::Error| client_error(errors::OVF_FILE_ERROR, &[name, &e.to_string()]);
+    let mut f = std::fs::File::open(file).map_err(file_error)?;
+    let image = disk_image::inspect_at(&mut f, offset, len).map_err(file_error)?;
+    if let Some((declared, found)) = crate::ovf_rules::format_mismatch(format, &image) {
+        return Err(client_error(
+            errors::OVF_DISK_FORMAT,
+            &[name, declared, found],
+        ));
+    }
+    match image {
+        Image::Supported {
+            format,
+            virtual_size,
+            file_size,
+        } => Ok((
+            DiskData::File {
+                path: file.to_owned(),
+                offset,
+                length: format.upload_length(virtual_size, file_size),
+                format,
+            },
+            virtual_size,
+        )),
+        Image::Convertible(_) => {
+            let failed = |e: &crate::disk::DiskError| crate::disk_upload::disk_failure(name, e);
+            let source =
+                crate::disk::FileSource::window(f, offset, len).map_err(|e| failed(&e.into()))?;
+            let disk = crate::disk::open(Arc::new(source), &package.extents_of(href))
+                .await
+                .map_err(|e| failed(&e))?;
+            let size = disk.virtual_size();
+            Ok((DiskData::Reader(disk), size))
+        }
+        Image::Unsupported(kind) => Err(client_error(
+            errors::OVF_UNSUPPORTED_DISK,
+            &[name, kind.name()],
+        )),
+    }
+}
+
+/// Where the bytes of `href` are: the file, the offset, the length, and
+/// whether the file is an expanded copy.
+fn locate_disk(
     package: &Package,
     href: &str,
     gz: bool,
     cancel: &CancelFlag,
-) -> Result<Upload, TaskOutcome> {
+) -> Result<(PathBuf, u64, u64, bool), TaskOutcome> {
     let missing = || TaskOutcome::Failed(client_error(errors::OVF_FILE_MISSING, &[href]));
     let file_error = |e: &dyn std::fmt::Display| {
         TaskOutcome::Failed(client_error(
@@ -1124,52 +1218,36 @@ fn prepare_disk(
         let len = std::fs::metadata(&out).map_err(|e| file_error(&e))?.len();
         (out, 0, len, true)
     } else {
-        let p = match &package.layout {
-            ovf_package::Layout::Ova(p, _) => p.clone(),
-            ovf_package::Layout::Folder(d) => {
-                if Path::new(href).is_absolute() {
-                    PathBuf::from(href)
-                } else {
-                    d.join(href)
-                }
-            }
-        };
-        (p, pf.offset, pf.len, false)
+        (package.path_of(href), pf.offset, pf.len, false)
     };
-    let image = std::fs::File::open(&file)
-        .and_then(|mut f| disk_image::inspect_at(&mut f, offset, len))
-        .map_err(|e| file_error(&e))?;
-    match image {
-        Image::Supported {
-            format,
-            virtual_size,
-            file_size,
-        } => Ok(Upload {
-            file,
-            offset,
-            length: format.upload_length(virtual_size, file_size),
-            format,
-            virtual_size,
-            temporary,
-        }),
-        Image::Unsupported(kind) => {
-            if temporary {
-                let _ = std::fs::remove_file(&file);
-            }
-            Err(TaskOutcome::Failed(client_error(
-                errors::OVF_UNSUPPORTED_DISK,
-                &[href, kind.name()],
-            )))
-        }
+    Ok((file, offset, len, temporary))
+}
+
+/// The template a system written by VMware takes its platform settings
+/// from.
+pub fn platform_template<'a>(
+    m: &'a crate::model::ConnectionModel,
+    system: &ovf::VirtualSystem,
+) -> Option<&'a Arc<VmRecord>> {
+    let hw = ovf::hardware(system)?;
+    if !ovf::is_vmware_system(hw) {
+        return None;
     }
+    crate::guest_os::closest_template(
+        m,
+        &system.vmw_os_type,
+        &system.os_description,
+        ovf::vmware_settings(hw).uefi,
+    )
+    .map(|(_, t)| t)
 }
 
 /// `CreateVm`: the record of the VM a virtual system describes.
 fn vm_record(
+    m: &crate::model::ConnectionModel,
     env: &Envelope,
     system: &ovf::VirtualSystem,
     mapping: &VmMapping,
-    image: bool,
 ) -> VmRecord {
     let hw = ovf::hardware(system).cloned().unwrap_or_default();
     let h = ovf::vm_hardware(&hw);
@@ -1179,11 +1257,11 @@ fn vm_record(
         } else {
             mapping.name.clone()
         },
-        name_description: if hw.vssd.description.is_empty() {
-            "Imported from an OVF/OVA package.".into()
-        } else {
-            hw.vssd.description.clone()
-        },
+        name_description: [&hw.vssd.description, &system.annotation]
+            .into_iter()
+            .find(|d| !d.is_empty())
+            .cloned()
+            .unwrap_or_else(|| "Imported from an OVF/OVA package.".into()),
         user_version: 1,
         power_state: VmPowerState::Halted,
         memory_target: h.memory,
@@ -1203,7 +1281,6 @@ fn vm_record(
         snapshot_time: xapi::DateTime("19700101T00:00:00Z".to_owned()),
         ..Default::default()
     };
-    let _ = image;
     if h.other_config.is_empty() {
         r.hvm_boot_policy = "BIOS order".into();
         r.hvm_boot_params = HashMap::from([("order".to_owned(), "dc".to_owned())]);
@@ -1239,6 +1316,14 @@ fn vm_record(
             }
             _ => {}
         }
+    }
+    if ovf::is_vmware_system(&hw) {
+        if let Some(t) = platform_template(m, system) {
+            crate::guest_os::apply_platform(&mut r, t);
+        }
+        let v = ovf::vmware_settings(&hw);
+        crate::guest_os::set_boot(&mut r, v.uefi, v.secure_boot);
+        crate::guest_os::set_cores_per_socket(&mut r, v.cores_per_socket);
     }
     r.domain_type = if r.hvm_boot_policy.is_empty() {
         DomainType::Pv
@@ -1337,7 +1422,7 @@ async fn import_systems(
                 vm: mapping.name.clone(),
             },
         );
-        let mut record = vm_record(env, system, mapping, spec.image.is_some());
+        let mut record = vm_record(&m, env, system, mapping);
         if let Some(vapp) = &made.vapp {
             record.appliance = vapp.clone();
         }
@@ -1349,7 +1434,7 @@ async fn import_systems(
         let hw = ovf::hardware(system).cloned().unwrap_or_default();
         let mut vif_device = 0;
         let mut has_cd = false;
-        for item in &hw.items {
+        for (item, wanted) in ovf::items_in_order(&hw) {
             if cancel.is_set() {
                 return Err(TaskOutcome::Cancelled);
             }
@@ -1381,7 +1466,7 @@ async fn import_systems(
                         continue;
                     }
                     has_cd = true;
-                    let wanted = ovf::wanted_device(item).or(Some("3".to_owned()));
+                    let wanted = wanted.or(Some("3".to_owned()));
                     let Some(device) = tri!(free_device(s, &vm, wanted).await) else {
                         tracing::warn!("no device left for the CD drive");
                         continue;
@@ -1417,12 +1502,7 @@ async fn import_systems(
                             },
                         );
                     }
-                    let up = {
-                        let (p, h, c) = (package.clone(), file.href.clone(), cancel.clone());
-                        tokio::task::spawn_blocking(move || prepare_disk(&p, &h, gz, &c))
-                            .await
-                            .unwrap_or(Err(TaskOutcome::Cancelled))?
-                    };
+                    let up = prepare_disk(package, &file.href, gz, &disk.format, cancel).await?;
                     let expected = file.size.unwrap_or(disk.capacity).max(1);
                     let from = base + (1.0 - base) * done as f64 / total as f64;
                     done += expected;
@@ -1436,16 +1516,18 @@ async fn import_systems(
                         &vm,
                         &mapping.name,
                         item,
-                        disk,
-                        &up,
+                        disk.capacity.max(up.virtual_size),
+                        &file.href,
+                        up.data,
                         &sr,
-                        ovf::disk_bootable(env, item),
+                        ovf::disk_bootable(env, item, wanted.as_deref()),
+                        wanted,
                         (disk_index, disk_count, from, to),
                         made,
                     )
                     .await;
-                    if up.temporary {
-                        let _ = std::fs::remove_file(&up.file);
+                    if let Some(copy) = up.temporary {
+                        let _ = std::fs::remove_file(copy);
                     }
                     uploaded?;
                 }
@@ -1483,163 +1565,67 @@ async fn upload_disk(
     vm: &Ref<Vm>,
     vm_name: &str,
     item: &Rasd,
-    disk: &ovf::DiskDef,
-    up: &Upload,
+    size: u64,
+    href: &str,
+    data: DiskData,
     sr: &Ref<Sr>,
     bootable: bool,
+    device: Option<String>,
     (index, count, from, to): (usize, usize, f64, f64),
     made: &mut Made,
 ) -> Result<(), TaskOutcome> {
-    let m = model(shared, connection);
-    let device = ovf::wanted_device(item);
     let label = if item.element_name.is_empty() {
         format!("{vm_name}_{}", device.clone().unwrap_or_default())
     } else {
         item.element_name.clone()
     };
-    let size = disk_image::round_up_mib(disk.capacity.max(up.virtual_size));
-    step(
-        shared,
-        op,
-        OperationStep::PreparingVdi {
-            disk: label.clone(),
-        },
-    );
-    if let Some(r) = m.srs.get(sr) {
-        let free = (r.physical_size - r.physical_utilisation).max(0) as u64;
-        if r.physical_size > 0 && size > free {
-            return Err(TaskOutcome::Failed(client_error(
-                errors::OVF_SR_SPACE,
-                &[
-                    &r.name_label,
-                    &crate::format::disk_size(size as i64),
-                    &label,
-                ],
-            )));
-        }
-    }
-    let rec = xapi::VdiRecord {
-        name_label: label.clone(),
-        name_description: item.description.clone(),
-        sr: sr.clone(),
-        virtual_size: size as i64,
-        r#type: VdiType::User,
-        sharable: false,
-        read_only: false,
-        managed: true,
-        on_boot: xapi::OnBoot::Persist,
-        snapshot_time: xapi::DateTime("19700101T00:00:00Z".to_owned()),
-        ..Default::default()
+    let file = Path::new(href)
+        .file_name()
+        .map_or_else(|| href.to_owned(), |n| n.to_string_lossy().into_owned());
+    let report: crate::disk_upload::Report = {
+        let (shared, label, file) = (shared.clone(), label.clone(), file.clone());
+        Arc::new(move |event| match event {
+            UploadEvent::Preparing => step(
+                &shared,
+                op,
+                OperationStep::PreparingVdi {
+                    disk: label.clone(),
+                },
+            ),
+            UploadEvent::Reading => step(
+                &shared,
+                op,
+                OperationStep::ReadingDisk { file: file.clone() },
+            ),
+            UploadEvent::Sending => step(
+                &shared,
+                op,
+                OperationStep::ImportingDisk {
+                    file: file.clone(),
+                    index,
+                    count,
+                },
+            ),
+            UploadEvent::Progress(f) => {
+                shared.update_operation(op, |o| o.progress = Some(from + (to - from) * f));
+            }
+        })
     };
-    let vdi = tri!(xapi::vdi::create(s, &rec).await);
-    made.vdis.push(vdi.clone());
-    let uuid = tri!(xapi::vdi::get_uuid(s, &vdi).await);
-    // `SR.GetStorageHost`, else the coordinator.
-    let host = m
-        .srs
-        .get(sr)
-        .and_then(|r| crate::objects::sr_home(&m, r))
-        .cloned()
-        .or_else(|| m.pool().map(|(_, p)| p.master.clone()))
-        .unwrap_or_default();
-    let (client, _) = tri!(crate::pool_run::transfer_client(
+    let disk = NewDisk {
+        label,
+        description: item.description.clone(),
+        size,
+        file,
+        sr: sr.clone(),
+        data,
+    };
+    let uploader = Uploader {
         shared,
         connection,
-        &host,
-        shared.options.transfer_timeout,
-    ));
-    let task = tri!(
-        xapi::task::create(
-            s,
-            "import_raw_vdi_task",
-            &format!("Importing disk {} to VDI {uuid}", up.file.display()),
-        )
-        .await
-    );
-    let file_name = up
-        .file
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    step(
-        shared,
-        op,
-        OperationStep::ImportingDisk {
-            file: file_name.clone(),
-            index,
-            count,
-        },
-    );
-    let mut file = match tokio::fs::File::open(&up.file).await {
-        Ok(f) => f,
-        Err(e) => {
-            let _ = xapi::task::destroy(s, &task).await;
-            return Err(TaskOutcome::Failed(client_error(
-                errors::OVF_FILE_ERROR,
-                &[&file_name, &e.to_string()],
-            )));
-        }
+        session: s,
+        cancel,
     };
-    if let Err(e) =
-        tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(up.offset)).await
-    {
-        let _ = xapi::task::destroy(s, &task).await;
-        return Err(TaskOutcome::Failed(client_error(
-            errors::OVF_FILE_ERROR,
-            &[&file_name, &e.to_string()],
-        )));
-    }
-    let length = up.length;
-    let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> =
-        match shared.options.transfer_faults.short_read_after {
-            Some(n) => Box::new(file.take(n.min(length))),
-            None => Box::new(file.take(length)),
-        };
-    let sent = {
-        let shared = shared.clone();
-        Arc::new(move |bytes: u64| {
-            let f = (bytes as f64 / length.max(1) as f64).min(1.0);
-            shared.update_operation(op, |o| o.progress = Some(from + (to - from) * f));
-        }) as Arc<dyn Fn(u64) + Send + Sync>
-    };
-    let cancelled = {
-        let cancel = cancel.clone();
-        Arc::new(move || cancel.is_set()) as Arc<dyn Fn() -> bool + Send + Sync>
-    };
-    let session_ref = s.session_ref().as_str().to_owned();
-    let params = [
-        ("session_id", session_ref.as_str()),
-        ("task_id", task.as_str()),
-        ("vdi", uuid.as_str()),
-        ("format", up.format.transfer_format()),
-    ];
-    let buffer = shared.options.transfer_buffer.max(1);
-    let uploaded = tokio::select! {
-        r = client.put_reader("import_raw_vdi", &params, reader, length, buffer, sent, cancelled) => r,
-        () = cancel.wait() => Err(xapi::Error::Cancelled),
-    };
-    let followed = end_task(shared, op, s, &task, uploaded.is_ok(), to).await;
-    if cancel.is_set() {
-        return Err(TaskOutcome::Cancelled);
-    }
-    match (uploaded, followed) {
-        (Ok(()), TaskOutcome::Succeeded) => {}
-        (Ok(()), other) => return Err(other),
-        (Err(xapi::Error::Cancelled), _) => return Err(TaskOutcome::Cancelled),
-        (Err(xapi::Error::Io(e)), _) => {
-            return Err(TaskOutcome::Failed(client_error(
-                errors::OVF_FILE_ERROR,
-                &[&file_name, &e.to_string()],
-            )));
-        }
-        (Err(_), TaskOutcome::Failed(server)) => return Err(TaskOutcome::Failed(server)),
-        (Err(e), _) => {
-            return Err(TaskOutcome::Failed(client_error(
-                errors::OVF_IMPORT_FAILED,
-                &[&file_name, &e.to_string()],
-            )));
-        }
-    }
+    let vdi = uploader.send(disk, &report, &mut made.vdis).await?;
     let Some(device) = tri!(free_device(s, vm, device).await) else {
         tracing::warn!("no device left for the disk; it is not attached");
         return Ok(());

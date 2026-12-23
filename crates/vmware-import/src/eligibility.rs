@@ -54,29 +54,39 @@ pub enum Ineligible {
 /// Encryption is judged by the disks: a vTPM makes vSphere encrypt the VM's
 /// own files ([`Vm::home_encrypted`]), which an import does not read.
 pub fn ineligibilities(vm: &Vm) -> Vec<Ineligible> {
+    let mut out = state_reasons(vm.power_state, &vm.connection_state, vm.has_snapshots);
+    if vm.template {
+        out.push(Ineligible::Template);
+    }
+    if !vm.readable {
+        out.push(Ineligible::SettingsUnreadable);
+    }
+    for disk in &vm.disks {
+        disk_reasons(disk, vm.has_snapshots, &mut out);
+    }
+    out
+}
+
+/// The reasons that come and go while a VM exists.
+pub(crate) fn state_reasons(
+    power: PowerState,
+    connection: &str,
+    has_snapshots: bool,
+) -> Vec<Ineligible> {
     let mut out = Vec::new();
-    match vm.power_state {
+    match power {
         PowerState::Off => {}
         PowerState::On => out.push(Ineligible::PoweredOn),
         PowerState::Suspended => out.push(Ineligible::Suspended),
         PowerState::Unknown => out.push(Ineligible::PowerStateUnknown),
     }
-    if vm.template {
-        out.push(Ineligible::Template);
-    }
-    if vm.connection_state != "connected" {
+    if connection != "connected" {
         out.push(Ineligible::Unreachable {
-            state: vm.connection_state.clone(),
+            state: connection.to_owned(),
         });
     }
-    if !vm.readable {
-        out.push(Ineligible::SettingsUnreadable);
-    }
-    if vm.has_snapshots {
+    if has_snapshots {
         out.push(Ineligible::HasSnapshots);
-    }
-    for disk in &vm.disks {
-        disk_reasons(disk, vm.has_snapshots, &mut out);
     }
     out
 }

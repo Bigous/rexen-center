@@ -60,6 +60,9 @@ fn window(
 ) -> (MockServer, Harness<'static, XenAdminApp>) {
     let server = runtime.block_on(MockServer::start_with_records(false, records));
     server.set_task_timing(2, Duration::from_millis(20));
+    // Before the connection: asked at its old address, the member takes
+    // long to fail.
+    runtime.block_on(server.serve_member(H2));
     let mut h = app_harness_with(runtime, store);
     connect(&mut h, &server);
     (server, h)
@@ -115,8 +118,7 @@ pub(super) fn loaded_lab() -> Value {
     db
 }
 
-pub(super) fn set_loads(runtime: &tokio::runtime::Runtime, server: &MockServer) {
-    runtime.block_on(server.serve_member(H2));
+pub(super) fn set_loads(server: &MockServer) {
     server.set_load(H1, "cpu_avg", Some(0.95));
     server.set_load(H2, "cpu_avg", Some(0.10));
     for id in APPS {
@@ -128,8 +130,7 @@ pub(super) fn set_loads(runtime: &tokio::runtime::Runtime, server: &MockServer) 
 fn the_tab_lists_what_is_wrong_and_ignores_on_request() {
     let runtime = runtime();
     let store = Arc::new(Store::default());
-    let (server, mut h) = window(&runtime, xapi_mock::fixture_records(), store.clone());
-    runtime.block_on(server.serve_member(H2));
+    let (_server, mut h) = window(&runtime, xapi_mock::fixture_records(), store.clone());
     let s = health_strings();
     // The pool's icon says it from the start.
     assert!(shows(&h, s.badge_hint_one));
@@ -413,7 +414,7 @@ fn residents(server: &MockServer, host: &str) -> usize {
 fn balancing_recommends_asks_and_migrates_the_ticked_moves() {
     let runtime = runtime();
     let (server, mut h) = window(&runtime, loaded_lab(), Arc::new(Store::default()));
-    set_loads(&runtime, &server);
+    set_loads(&server);
     let s = health_strings();
     open_balance(&mut h);
     let moves = proposed(&h).unwrap();
@@ -455,7 +456,7 @@ fn balancing_recommends_asks_and_migrates_the_ticked_moves() {
 fn balancing_stops_at_a_failed_move() {
     let runtime = runtime();
     let (server, mut h) = window(&runtime, loaded_lab(), Arc::new(Store::default()));
-    set_loads(&runtime, &server);
+    set_loads(&server);
     let s = health_strings();
     // From the finding's button.
     health_tab(&mut h);
@@ -485,7 +486,6 @@ fn balancing_stops_at_a_failed_move() {
 fn balancing_a_pool_in_order_or_with_one_server() {
     let runtime = runtime();
     let (server, mut h) = window(&runtime, loaded_lab(), Arc::new(Store::default()));
-    runtime.block_on(server.serve_member(H2));
     server.set_load(H1, "cpu_avg", Some(0.20));
     server.set_load(H2, "cpu_avg", Some(0.15));
     for id in APPS {
@@ -498,8 +498,7 @@ fn balancing_a_pool_in_order_or_with_one_server() {
     assert!(!last_enabled(&h, s.balance_apply));
     press(&mut h, strings().cancel);
     // The lab as it is has a server in maintenance mode.
-    let (server, mut h) = lab(&runtime);
-    runtime.block_on(server.serve_member(H2));
+    let (_server, mut h) = lab(&runtime);
     let c = conn_id(&h);
     select(&mut h, Selection::Pool(c, Ref::new(POOL)));
     open_menu(&mut h, crate::pool_strings::pool_strings().menu_pool);

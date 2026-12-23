@@ -10,6 +10,7 @@ use roxmltree::Node;
 
 use crate::client::{ApiType, Client};
 use crate::datastore::{DatastoreLocation, ESXI_DATACENTER, split_datastore_path};
+use crate::eligibility::{Ineligible, state_reasons};
 use crate::error::{Error, Result};
 use crate::soap::typed_fault;
 use crate::xml::{
@@ -52,6 +53,12 @@ const VMS: [(&str, &[&str]); 1] = [(
         "config.hardware.memoryMB",
         "config.hardware.device",
     ],
+)];
+
+/// What [`Client::check`] reads.
+const STATE: [(&str, &[&str]); 1] = [(
+    "VirtualMachine",
+    &["runtime.powerState", "runtime.connectionState", "snapshot"],
 )];
 
 /// Power state of a VM.
@@ -462,6 +469,38 @@ impl Client {
         Ok(Inventory { api_type, vms })
     }
 
+    /// Looks again at the state of the VM `moref`: whether it is running, has
+    /// snapshots, or cannot be reached. An import does it before and after it
+    /// reads the disks, as the inventory may be old by then. Of the reasons a
+    /// VM cannot be imported, only the ones that change with time are looked
+    /// for; none means that it is still halted and whole.
+    pub async fn check(&self, moref: &str) -> Result<Vec<Ineligible>> {
+        let service = self.shared.service()?;
+        let target = MoRef {
+            kind: "VirtualMachine".to_owned(),
+            id: moref.to_owned(),
+        };
+        let arguments = format!(
+            "{}<specSet>{}<objectSet>{}<skip>false</skip></objectSet></specSet><options/>",
+            service.property_collector.element("_this"),
+            property_sets(&STATE),
+            target.element("obj"),
+        );
+        let (mut seen, mut found) = (0, None);
+        self.shared
+            .call("RetrievePropertiesEx", &arguments, |r| {
+                page(r, &mut seen, &mut |o: Object<'_, '_>| {
+                    found = Some(state_reasons(
+                        power_state(&o),
+                        &o.text("runtime.connectionState"),
+                        o.node("snapshot").is_some(),
+                    ));
+                })
+            })
+            .await?;
+        found.ok_or_else(|| Error::Protocol("the virtual machine has no state".to_owned()))
+    }
+
     /// Gives every object of the types in `wanted` to `add`, with the
     /// properties asked for.
     async fn collect(
@@ -511,14 +550,7 @@ impl Client {
         wanted: &[(&str, &[&str])],
         add: &mut impl FnMut(Object<'_, '_>),
     ) -> Result<()> {
-        let mut specs = String::new();
-        for (kind, paths) in wanted {
-            specs.push_str(&format!("<propSet><type>{kind}</type><all>false</all>"));
-            for path in *paths {
-                specs.push_str(&format!("<pathSet>{path}</pathSet>"));
-            }
-            specs.push_str("</propSet>");
-        }
+        let specs = property_sets(wanted);
         let arguments = format!(
             "{}<specSet>{specs}<objectSet>{}<skip>true</skip>\
              <selectSet xsi:type=\"TraversalSpec\"><name>view</name><type>ContainerView</type>\
@@ -554,6 +586,19 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// The `propSet`s that ask for `wanted`.
+fn property_sets(wanted: &[(&str, &[&str])]) -> String {
+    let mut specs = String::new();
+    for (kind, paths) in wanted {
+        specs.push_str(&format!("<propSet><type>{kind}</type><all>false</all>"));
+        for path in *paths {
+            specs.push_str(&format!("<pathSet>{path}</pathSet>"));
+        }
+        specs.push_str("</propSet>");
+    }
+    specs
 }
 
 /// Reads one page; returns the token for the next, if there is one. No
@@ -702,6 +747,15 @@ impl Places {
     }
 }
 
+fn power_state(object: &Object<'_, '_>) -> PowerState {
+    match object.text("runtime.powerState").as_str() {
+        "poweredOff" => PowerState::Off,
+        "poweredOn" => PowerState::On,
+        "suspended" => PowerState::Suspended,
+        _ => PowerState::Unknown,
+    }
+}
+
 fn vm(object: &Object<'_, '_>, places: &Places) -> Vm {
     let boot_options = object.node("config.bootOptions");
     let devices = object.node("config.hardware.device");
@@ -735,12 +789,7 @@ fn vm(object: &Object<'_, '_>, places: &Places) -> Vm {
     Vm {
         name: object.name(),
         uuid: object.text("config.uuid"),
-        power_state: match object.text("runtime.powerState").as_str() {
-            "poweredOff" => PowerState::Off,
-            "poweredOn" => PowerState::On,
-            "suspended" => PowerState::Suspended,
-            _ => PowerState::Unknown,
-        },
+        power_state: power_state(object),
         connection_state: state,
         readable: devices.is_some() && object.node("config.hardware.memoryMB").is_some(),
         template: is_true(&object.text("config.template")),

@@ -15,7 +15,7 @@ pub(crate) const CHUNK: usize = 64 << 10;
 pub(crate) const VHD_BLOCK: u64 = 2 << 20;
 
 /// Offset → chunk (never all zeros).
-pub(crate) type Content = BTreeMap<u64, Vec<u8>>;
+pub type Content = BTreeMap<u64, Vec<u8>>;
 
 fn xxh(data: &[u8]) -> String {
     crate::xva::xxh64_hex(data)
@@ -23,7 +23,7 @@ fn xxh(data: &[u8]) -> String {
 
 /// The digest of `content`: the hash of each non-zero chunk's offset and
 /// hash.
-pub(crate) fn digest(content: &Content) -> String {
+pub fn digest(content: &Content) -> String {
     let mut all = String::new();
     for (offset, chunk) in content {
         if chunk.iter().any(|b| *b != 0) {

@@ -17,8 +17,10 @@
 //!
 //! Its layout: a copy of the footer, the header, the block table, the blocks
 //! in the order of the disk, each after a bitmap saying that all its sectors
-//! are there, and the footer. One block at a time is in memory.
+//! are there, and the footer. One block at a time is in memory, or as many as
+//! [`VhdOptions::at_once`] says.
 
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -50,6 +52,10 @@ pub struct VhdOptions {
     pub scan_zeros: bool,
     /// The VHD's unique identifier.
     pub uuid: [u8; 16],
+    /// How many blocks are read at once (0 is 1): more than one makes up for
+    /// a source that is slow to answer, such as a server. That many blocks,
+    /// and one more, are in memory.
+    pub at_once: usize,
 }
 
 /// Which blocks the VHD of a disk holds.
@@ -60,6 +66,7 @@ pub struct VhdPlan {
     /// The blocks sent, in order.
     blocks: Vec<u32>,
     uuid: [u8; 16],
+    at_once: usize,
 }
 
 impl VhdPlan {
@@ -77,7 +84,11 @@ impl VhdPlan {
         if source > MAX_VHD_SIZE {
             return Err(DiskError::TooLargeForVhd(source));
         }
+        let at_once = options.at_once.max(1);
         let mut blocks: Vec<u32> = Vec::new();
+        // Stored, not looked into yet.
+        let mut unread: Vec<u32> = Vec::new();
+        let mut last_seen = None;
         let mut at = 0;
         while at < source {
             let run = disk.run_at(at, PLAN_STEP.min(source - at)).await?;
@@ -89,14 +100,22 @@ impl VhdPlan {
                 for block in first..=last {
                     // At most 2040 GiB / 2 MiB.
                     let block = block as u32;
-                    if blocks.last() != Some(&block)
-                        && (!options.scan_zeros || has_data(disk, block).await?)
-                    {
+                    if last_seen.replace(block) == Some(block) {
+                        continue;
+                    }
+                    if !options.scan_zeros {
                         blocks.push(block);
+                        continue;
+                    }
+                    unread.push(block);
+                    if unread.len() == at_once {
+                        keep_data(disk, &mut unread, &mut blocks).await?;
+                        progress((u64::from(block) * BLOCK).min(source));
                     }
                 }
             }
             at += run.len;
+            keep_data(disk, &mut unread, &mut blocks).await?;
             progress(at);
             tokio::task::yield_now().await;
         }
@@ -104,6 +123,7 @@ impl VhdPlan {
             size: round_up_mib(source),
             blocks,
             uuid: options.uuid,
+            at_once,
         })
     }
 
@@ -135,7 +155,8 @@ impl VhdPlan {
             disk,
             plan: self,
             next: Next::Start,
-            reading: None,
+            reading: VecDeque::new(),
+            asked: 0,
             chunk: Bytes::new(),
         }
     }
@@ -172,6 +193,38 @@ impl VhdPlan {
         }
         out.into()
     }
+}
+
+/// Moves the blocks of `unread` that hold data to `blocks`, reading them all
+/// at once.
+async fn keep_data(
+    disk: &dyn DiskReader,
+    unread: &mut Vec<u32>,
+    blocks: &mut Vec<u32>,
+) -> Result<(), DiskError> {
+    let mut reads: Vec<(u32, BoxFuture<'_, _>, Option<bool>)> = unread
+        .drain(..)
+        .map(|b| (b, Box::pin(has_data(disk, b)) as BoxFuture<'_, _>, None))
+        .collect();
+    std::future::poll_fn(|cx| {
+        let mut waiting = false;
+        for (_, read, found) in reads.iter_mut().filter(|r| r.2.is_none()) {
+            match read.as_mut().poll(cx) {
+                Poll::Ready(Ok(data)) => *found = Some(data),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => waiting = true,
+            }
+        }
+        if waiting {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(()))
+        }
+    })
+    .await?;
+    let kept = reads.iter().filter(|r| r.2 == Some(true)).map(|r| r.0);
+    blocks.extend(kept);
+    Ok(())
 }
 
 /// Whether a block of the disk holds a byte that is not zero.
@@ -220,9 +273,22 @@ pub struct VhdStream {
     plan: VhdPlan,
     footer: [u8; 512],
     next: Next,
-    reading: Option<BoxFuture<'static, Result<Bytes, DiskError>>>,
+    /// The blocks being read, in order: the next one sent and, with
+    /// [`VhdOptions::at_once`], the ones after it.
+    reading: VecDeque<BlockRead>,
+    /// How many blocks have been asked for.
+    asked: usize,
     /// For `AsyncRead`: what is left of the last piece.
     chunk: Bytes,
+}
+
+/// A block being read on a task of its own, stopped when dropped.
+struct BlockRead(tokio::task::JoinHandle<Result<Bytes, DiskError>>);
+
+impl Drop for BlockRead {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl VhdStream {
@@ -249,17 +315,23 @@ impl VhdStream {
             Next::Start => (self.plan.start(&self.footer), sent(0)),
             Next::Bitmap(n) => (Bytes::from_static(&[0xff; BITMAP as usize]), Next::Block(n)),
             Next::Block(n) => {
-                let start = u64::from(self.plan.blocks[n]) * BLOCK;
-                let reading = self.reading.get_or_insert_with(|| {
-                    let disk = self.disk.clone();
-                    Box::pin(async move { read_block(&*disk, start).await })
-                });
-                let read = ready!(reading.as_mut().poll(cx));
-                self.reading = None;
-                match read {
+                while self.reading.len() < self.plan.at_once
+                    && let Some(block) = self.plan.blocks.get(self.asked)
+                {
+                    let (disk, start) = (self.disk.clone(), u64::from(*block) * BLOCK);
+                    self.reading.push_back(BlockRead(tokio::spawn(async move {
+                        read_block(&*disk, start).await
+                    })));
+                    self.asked += 1;
+                }
+                let first = self.reading.front_mut().expect("a block to send");
+                let read = ready!(Pin::new(&mut first.0).poll(cx));
+                self.reading.pop_front();
+                match read.unwrap_or_else(|e| Err(io::Error::other(e).into())) {
                     Ok(bytes) => (bytes, sent(n + 1)),
                     Err(e) => {
                         self.next = Next::End;
+                        self.reading.clear();
                         return Poll::Ready(Some(Err(e)));
                     }
                 }
