@@ -949,6 +949,57 @@ asks for full colour.
 
 </details>
 
+<details>
+<summary><b>🩺 Health, load balancing and inventory</b></summary>
+
+- a **Health** tab on a pool and on a standalone server, and a **Health**
+  page over every connected pool (from the home page and the views menu
+  under the tree): what is wrong, how serious it is, why it matters, and
+  buttons for the actions of the console that fix it, with their usual
+  questions and permission checks. It looks at servers (CPU, memory,
+  control domain memory, versions, maintenance, clocks, certificates),
+  storage (space, over-allocation, broken or unplugged repositories,
+  default storage, disks attached to nothing, multipath), networks (bond
+  links, the management interface), VMs (old snapshots, guest tools, what
+  keeps a VM on its server, long halted), high availability and unread
+  alerts. What a server does not report is left out, never guessed. A
+  finding can be ignored for one object; each check and its threshold is
+  in **Options > Health**; a pool with errors has a red dot on its icon;
+  **Copy Report** and **Save Report** write Markdown;
+- **Pool > Balance Load**: each server's CPU and memory over the last 15
+  minutes, hour or day, and the VM migrations that would even them out, now
+  and after. Each move was checked with the server first. Moves can be
+  unticked, and nothing moves before Apply; then they run one at a time in
+  the Events panel, a failure stops the rest and Cancel stops after the
+  current one. VMs tagged `no-balance` never move, VMs that share a tag
+  `anti-affinity:<group>` are kept on different servers, and an HA pool must
+  still survive the failures it is set to;
+- **File > Export Inventory**: the contents of the pools as CSV files, in a
+  folder or one ZIP file, and **Export to CSV** on the Search tab for the
+  grid it shows. The files are UTF-8 with a header row; sizes are bytes,
+  times are UTC in ISO 8601, lists are joined with `; ` and what a server
+  does not say is empty. No password, key or storage configuration is
+  written. Names are written as they are, so a spreadsheet may read one that
+  starts with `=` as a formula: import the columns as text if other people
+  name your objects. The columns are stable: one may be added, and renaming
+  one is announced in the changelog.
+
+| File | One row per | Columns |
+|---|---|---|
+| `pools.csv` | pools and standalone servers | `pool`, `pool_uuid`, `description`, `coordinator`, `coordinator_uuid`, `servers`, `vms`, `running_vms`, `default_storage`, `default_storage_uuid`, `ha_enabled`, `ha_failures_to_tolerate`, `tags` |
+| `servers.csv` | servers | `pool`, `pool_uuid`, `name`, `uuid`, `description`, `hostname`, `address`, `coordinator`, `enabled`, `live`, `maintenance_mode`, `product`, `version`, `build`, `xen_version`, `kernel_version`, `cpu_model`, `cpu_sockets`, `cpus`, `memory_total_bytes`, `memory_free_bytes`, `running_vms`, `manufacturer`, `model`, `serial_number`, `started`, `tags` |
+| `server_nics.csv` | the servers' network interfaces | `pool`, `pool_uuid`, `server`, `server_uuid`, `name`, `uuid`, `device`, `mac`, `mtu`, `vlan`, `network`, `network_uuid`, `link`, `speed_mbit`, `management`, `ip_mode`, `ip`, `netmask`, `gateway`, `dns` |
+| `vms.csv` | VMs, without templates and snapshots | `pool`, `pool_uuid`, `name`, `uuid`, `description`, `power_state`, `server`, `server_uuid`, `home_server`, `vcpus`, `vcpus_max`, `memory_static_max_bytes`, `memory_dynamic_min_bytes`, `memory_dynamic_max_bytes`, `memory_actual_bytes`, `os`, `ip_addresses`, `guest_tools`, `guest_tools_version`, `boot_mode`, `ha_restart_priority`, `started`, `disks`, `disks_bytes`, `snapshots`, `tags` |
+| `vm_disks.csv` | the VMs' disks | `pool`, `pool_uuid`, `vm`, `vm_uuid`, `position`, `device`, `bootable`, `read_only`, `attached`, `disk`, `disk_uuid`, `size_bytes`, `storage`, `storage_uuid` |
+| `vm_interfaces.csv` | the VMs' network interfaces | `pool`, `pool_uuid`, `vm`, `vm_uuid`, `uuid`, `device`, `mac`, `mtu`, `network`, `network_uuid`, `attached`, `ip_addresses` |
+| `snapshots.csv` | snapshots | `pool`, `pool_uuid`, `vm`, `vm_uuid`, `name`, `uuid`, `description`, `taken`, `with_memory`, `scheduled`, `disks_bytes` |
+| `storage.csv` | storage repositories | `pool`, `pool_uuid`, `name`, `uuid`, `description`, `type`, `content`, `shared`, `default`, `server`, `connected`, `size_bytes`, `used_bytes`, `allocated_bytes`, `tags` |
+| `disks.csv` | virtual disks | `pool`, `pool_uuid`, `name`, `uuid`, `description`, `storage`, `storage_uuid`, `type`, `size_bytes`, `used_bytes`, `read_only`, `snapshot`, `snapshot_of_uuid`, `attached_to`, `changed_block_tracking`, `tags` |
+| `networks.csv` | networks | `pool`, `pool_uuid`, `name`, `uuid`, `description`, `bridge`, `vlan`, `nic`, `mtu`, `vm_interfaces`, `tags` |
+| `health.csv` | the findings of the health checks | `pool`, `pool_uuid`, `severity`, `area`, `check`, `object_type`, `object`, `object_uuid`, `finding`, `explanation`, `ignored` |
+
+</details>
+
 ## MCP server
 
 `rexencenter --mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
@@ -1203,7 +1254,8 @@ refused, listing their UUIDs). `server` (a saved address, pool name or pool
 UUID) may be left out when one server is configured; list tools without it
 cover every configured server. Read tools answer from the live cache the
 connection keeps through `event.from`, so they make no call to the server;
-`get_performance` reads the RRDs as the Performance tab does.
+`get_performance` reads the RRDs as the Performance tab does, and the
+health and balancing tools measure the servers' load as the window does.
 
 | Tool | What it returns or does |
 |---|---|
@@ -1218,6 +1270,8 @@ connection keeps through `event.from`, so they make no call to the server;
 | `get_vm_metrics_summary` | The average, minimum, maximum and latest of each of a VM's figures over a recent window, so a plan needs no raw series |
 | `list_templates`, `list_isos` | What a VM can be made from (vCPUs, memory, disks, whether an SR is needed), and the ISO libraries' images |
 | `list_tasks` | The operations running on the server now, by any client |
+| `get_health` | What the health checks of the window find (filters: severity, area, pool), with its thresholds and ignored findings |
+| `get_balance_recommendations` | The VM migrations that would balance a pool, checked with the server, and each host's load now and after; nothing is moved |
 
 The write tools, by group (a tool is listed only when its group is on):
 

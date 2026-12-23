@@ -239,6 +239,7 @@ pub fn pool_entries(state: &AppState, conn: &ConnectionView) -> Vec<Entry> {
     entries.push(crate::dr_ui::menu_entry(conn));
     entries.push(crate::vmss_ui::manage_entry(conn));
     entries.push(crate::host_updates_ui::menu_entry(conn));
+    entries.push(crate::balance_ui::menu_entry(conn));
     entries.push(Entry::Separator);
     entries.extend([
         Entry::Named {

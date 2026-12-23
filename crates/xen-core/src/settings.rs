@@ -256,6 +256,8 @@ pub struct Settings {
     pub preferences: Preferences,
     #[serde(rename = "server")]
     pub servers: Vec<SavedServer>,
+    /// The health checks: thresholds, what is ignored (`[health]`).
+    pub health: crate::health::HealthSettings,
 }
 
 impl Settings {

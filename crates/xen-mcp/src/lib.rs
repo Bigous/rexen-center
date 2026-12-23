@@ -28,6 +28,7 @@
 pub mod approval;
 pub mod audit;
 pub mod config;
+mod health;
 pub mod http;
 pub mod perf;
 pub mod plans;

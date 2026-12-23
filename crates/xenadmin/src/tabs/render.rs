@@ -53,7 +53,18 @@ pub fn table(ui: &mut Ui, id: &str, table: &Table) {
         .show(ui, |ui| {
             Grid::new(("table", id))
                 .num_columns(table.columns.len())
-                .striped(true)
+                .with_row_color({
+                    // The first line is the headings.
+                    let marked: Vec<bool> = table.rows.iter().map(|r| r.marked).collect();
+                    move |line, style| {
+                        let at = line.checked_sub(1);
+                        if at.and_then(|i| marked.get(i)).copied().unwrap_or(false) {
+                            Some(style.visuals.selection.bg_fill)
+                        } else {
+                            (line % 2 == 1).then_some(style.visuals.faint_bg_color)
+                        }
+                    }
+                })
                 .spacing([18.0, 6.0])
                 .show(ui, |ui| {
                     for column in &table.columns {
@@ -64,6 +75,10 @@ pub fn table(ui: &mut Ui, id: &str, table: &Table) {
                         for (i, cell) in row.cells.iter().enumerate() {
                             match row.meter {
                                 Some(meter) if meter.column == i => meter_cell(ui, meter, cell),
+                                _ if row.marked => {
+                                    let color = ui.visuals().selection.stroke.color;
+                                    ui.label(RichText::new(cell).color(color));
+                                }
                                 _ if row.greyed => {
                                     ui.label(RichText::new(cell).weak());
                                 }

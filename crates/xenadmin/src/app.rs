@@ -65,6 +65,8 @@ pub(crate) enum Selection {
     ViewRoot(xen_core::search_eval::OrgView),
     /// The root of a saved search, by UUID.
     SavedSearch(String),
+    /// The health checks of every connected pool.
+    Health,
 }
 
 impl Selection {
@@ -82,7 +84,8 @@ impl Selection {
             | Self::Folder(_)
             | Self::Group(_)
             | Self::ViewRoot(_)
-            | Self::SavedSearch(_) => None,
+            | Self::SavedSearch(_)
+            | Self::Health => None,
         }
     }
 }
@@ -128,6 +131,7 @@ pub(crate) enum MenuCommand {
     Disconnect,
     DisconnectAll,
     Import,
+    ExportInventory,
     Cut,
     Copy,
     Paste,
@@ -206,6 +210,7 @@ pub struct XenAdminApp {
     cert_prompts: VecDeque<CertificatePrompt>,
     about: crate::about::About,
     options_open: bool,
+    options_page: OptionsPage,
     events_open: bool,
     errors: Vec<String>,
     /// Tree derived from each connection's last model snapshot and the view
@@ -280,8 +285,20 @@ pub struct XenAdminApp {
     update: crate::update_ui::UpdateUi,
     /// Server updates: the Install Updates wizard and the Discard question.
     host_updates: crate::host_updates_ui::HostUpdatesUi,
+    /// The health checks, the balancing advisor and the inventory export.
+    health: crate::health_ui::HealthUi,
+    balance: crate::balance_ui::BalanceUi,
+    inventory: crate::inventory_ui::InventoryUi,
     /// The approval of an assistant's changes (the MCP server asks).
     mcp: crate::mcp_ui::McpApprovalUi,
+}
+
+/// The pages of the Options window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum OptionsPage {
+    #[default]
+    General,
+    Health,
 }
 
 /// The views of the notifications area (the original's Alerts and Events).
@@ -315,6 +332,7 @@ impl XenAdminApp {
             cert_prompts: VecDeque::new(),
             about: crate::about::About::default(),
             options_open: false,
+            options_page: OptionsPage::default(),
             events_open: true,
             errors: Vec::new(),
             tree_cache: HashMap::new(),
@@ -339,6 +357,9 @@ impl XenAdminApp {
             vmss: crate::vmss_ui::VmssUi::default(),
             dr: crate::dr_ui::DrUi::default(),
             host_updates: crate::host_updates_ui::HostUpdatesUi::default(),
+            health: crate::health_ui::HealthUi::default(),
+            balance: crate::balance_ui::BalanceUi::default(),
+            inventory: crate::inventory_ui::InventoryUi::default(),
             org: crate::org_ui::OrgUi::default(),
             dev: crate::dev_ui::DevUi::default(),
             last_selection: None,
@@ -427,6 +448,7 @@ impl XenAdminApp {
                         && !self.migrate.on_precheck(id, &result)
                         && !self.vmss.on_precheck(id, &result)
                         && !self.dr.on_precheck(id, &result)
+                        && !self.balance.on_precheck(id, &result)
                     {
                         self.storage.on_precheck(&state, id, result);
                     }
@@ -894,6 +916,16 @@ impl XenAdminApp {
                 self.open_import(state);
                 ui.close();
             }
+            if ui
+                .add_enabled(
+                    any_connected,
+                    Button::new(crate::health_strings::health_strings().export_menu),
+                )
+                .clicked()
+            {
+                self.inventory.open();
+                ui.close();
+            }
             ui.separator();
             if ui.button(s.menu_quit).clicked() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1050,6 +1082,11 @@ impl XenAdminApp {
                     crate::xva_strings::xva_strings().menu_import,
                     any_connected,
                     MenuCommand::Import,
+                ),
+                Item::command(
+                    crate::health_strings::health_strings().export_menu,
+                    any_connected,
+                    MenuCommand::ExportInventory,
                 ),
             ],
         );
@@ -1296,6 +1333,7 @@ impl XenAdminApp {
             }
             MenuCommand::DisconnectAll => self.disconnect_all(state),
             MenuCommand::Import => self.open_import(state),
+            MenuCommand::ExportInventory => self.inventory.open(),
             // egui turns these into the Cut, Copy and Paste events of the
             // next frame, as for the keys.
             MenuCommand::Cut => ctx.send_viewport_cmd(ViewportCommand::RequestCut),
@@ -1410,6 +1448,9 @@ impl XenAdminApp {
             self.selection = None;
             self.org.imported = None;
         }
+        if std::mem::take(&mut self.org.open_health) {
+            self.selection = Some(Selection::Health);
+        }
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let label = ui.label(RichText::new(t.tree_filter_label).weak());
@@ -1498,7 +1539,7 @@ impl XenAdminApp {
             node.set_open(true);
         }
         node.show_header(ui, |ui| {
-            icons::pool(ui);
+            icons::badged(ui, self.health.badge(conn.id), icons::pool);
             let response = self.tree_label(
                 ui,
                 Selection::Pool(conn.id, pool.pool_ref.clone()),
@@ -1554,11 +1595,16 @@ impl XenAdminApp {
         } else {
             HostState::Connected
         };
+        // A pool's own icon has the badge.
+        let badge = xen_core::pool::visible_pool(&conn.model)
+            .is_none()
+            .then(|| self.health.badge(conn.id))
+            .flatten();
         let selection = Selection::Host(conn.id, host.host_ref.clone());
         if host.vms.is_empty() && host.srs.is_empty() {
             ui.horizontal(|ui| {
                 ui.add_space(ui.spacing().indent);
-                icons::host_state(ui, icon);
+                icons::badged(ui, badge, |ui| icons::host_state(ui, icon));
                 let response = self.tree_label(ui, selection, &host.name);
                 self.host_drop(ui, &response, state, conn, &host.host_ref);
                 self.host_context_menu(&response, conn, &host.host_ref);
@@ -1571,7 +1617,7 @@ impl XenAdminApp {
             node.set_open(true);
         }
         node.show_header(ui, |ui| {
-            icons::host_state(ui, icon);
+            icons::badged(ui, badge, |ui| icons::host_state(ui, icon));
             let response = self.tree_label(ui, selection, &host.name);
             self.host_drop(ui, &response, state, conn, &host.host_ref);
             self.host_context_menu(&response, conn, &host.host_ref);
@@ -1914,6 +1960,10 @@ impl XenAdminApp {
             }
             return;
         }
+        if selection == Some(Selection::Health) {
+            self.health.page(ui, state, &mut self.ops, &self.backend);
+            return;
+        }
         match (&selection, conn, subject) {
             (_, Some(conn), Some(subject)) => self.object_details(ui, state, conn, subject),
             (Some(Selection::Connection(_)), Some(conn), _) => self.connection_details(ui, conn),
@@ -1928,6 +1978,7 @@ impl XenAdminApp {
     fn welcome(&mut self, ui: &mut Ui, state: &AppState) {
         let s = strings();
         let mut add = false;
+        let mut health = false;
         ui.vertical_centered(|ui| {
             ui.add_space((ui.available_height() * 0.25).clamp(16.0, 160.0));
             ui.label(
@@ -1971,6 +2022,11 @@ impl XenAdminApp {
                     ],
                 ));
             }
+            if state.connections.iter().any(|c| c.status.is_connected()) {
+                ui.add_space(6.0);
+                health = ui.button(self.health.home_label()).clicked();
+                ui.add_space(6.0);
+            }
             // The tree says how to connect when there is nothing yet.
             if saved > 0 || !state.connections.is_empty() {
                 ui.label(RichText::new(s.tree_no_selection).weak());
@@ -1978,6 +2034,9 @@ impl XenAdminApp {
         });
         if add {
             self.open_connect_dialog(state, None);
+        }
+        if health {
+            self.selection = Some(Selection::Health);
         }
     }
 
@@ -2156,6 +2215,11 @@ impl XenAdminApp {
                 self.tab = Tab::General;
                 self.selection = Some(next);
             }
+            return;
+        }
+        if self.tab == Tab::Health {
+            self.health
+                .tab(ui, state, conn, &mut self.ops, &self.backend);
             return;
         }
         if self.tab == Tab::Snapshots {
@@ -2352,7 +2416,14 @@ impl XenAdminApp {
                             .rescan_button(ui, conn, r, sr, &mut self.ops, &self.backend);
                     });
                     ui.add_space(4.0);
-                    tabs::render::table(ui, "sr-disks", &tabs::storage::sr_disks(ctx, sr));
+                    let marked = self
+                        .health
+                        .marked
+                        .as_ref()
+                        .filter(|m| m.connection == conn.id && m.sr == *r)
+                        .map_or(&[][..], |m| &m.disks);
+                    let table = tabs::storage::sr_disks_marked(ctx, sr, marked);
+                    tabs::render::table(ui, "sr-disks", &table);
                 }
                 (Tab::PhysicalStorage, Subject::Host(r, _)) => {
                     tabs::render::table(ui, "srs", &tabs::storage::physical_storage(ctx, Some(r)));
@@ -2582,6 +2653,26 @@ impl XenAdminApp {
         }
     }
 
+    /// What the buttons of the health views ask of the app.
+    fn health_requests(&mut self) {
+        self.health.end_frame(&self.backend);
+        self.errors.append(&mut self.health.errors);
+        if let Some((selection, tab)) = self.health.go.take() {
+            self.selection = Some(selection);
+            if let Some(tab) = tab {
+                self.tab = tab;
+            }
+        }
+        if std::mem::take(&mut self.health.open_alerts) {
+            self.events_open = true;
+            self.notifications = Notifications::Alerts;
+        }
+        if std::mem::take(&mut self.health.open_options) {
+            self.options_open = true;
+            self.options_page = OptionsPage::Health;
+        }
+    }
+
     fn options_window(&mut self, ctx: &Context, state: &AppState) {
         if !self.options_open {
             return;
@@ -2590,13 +2681,36 @@ impl XenAdminApp {
         let mut open = true;
         let mut close = false;
         let mut preferences = state.settings.preferences.clone();
+        let mut health = state.settings.health.clone();
         dialog_window(s.options_title)
+            .id(egui::Id::unique("options"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(460.0)
             .show(ctx, |ui| {
+                let h = crate::health_strings::health_strings();
+                crate::controls::tab_view(
+                    ui,
+                    &mut self.options_page,
+                    [
+                        (OptionsPage::General, h.options_general),
+                        (OptionsPage::Health, h.options_tab),
+                    ],
+                );
+                ui.add_space(12.0);
+                if self.options_page == OptionsPage::Health {
+                    ui.set_width(460.0);
+                    crate::health_ui::options(ui, &mut health);
+                    ui.add_space(8.0);
+                    dialog_buttons(ui, |row| {
+                        if row.button(ButtonRole::Cancel, s.close).clicked() {
+                            close = true;
+                        }
+                    });
+                    return;
+                }
                 ui.checkbox(&mut preferences.save_passwords, s.options_save_passwords);
                 ui.checkbox(&mut preferences.restore_connections, s.options_restore);
                 ui.add_space(8.0);
@@ -2655,8 +2769,13 @@ impl XenAdminApp {
             self.backend
                 .send(Command::SetPreferences(Preferences { ..preferences }));
         }
+        if health != state.settings.health {
+            self.backend
+                .send(Command::SetHealthOptions(Box::new(health)));
+        }
         if close || !open {
             self.options_open = false;
+            self.options_page = OptionsPage::default();
         }
     }
 
@@ -2743,6 +2862,7 @@ impl eframe::App for XenAdminApp {
         self.native_menu_commands(&ctx, &state);
         self.apply_appearance(&ctx, &state.settings.preferences);
         style_dialogs(&ctx, self.window_frame.as_ref());
+        self.health.frame(&ctx, &state, &self.backend);
         self.update_consoles(&state);
         let shown_perf = self.selected_perf(&state);
         self.performance
@@ -2759,6 +2879,13 @@ impl eframe::App for XenAdminApp {
         if self.selection != self.last_selection {
             self.org.imported = None;
             self.last_selection = self.selection.clone();
+            // The marks last while their SR is shown.
+            let keep = |m: &crate::health_ui::MarkedDisks| {
+                self.selection == Some(Selection::Sr(m.connection, m.sr.clone()))
+            };
+            if !self.health.marked.as_ref().is_some_and(keep) {
+                self.health.marked = None;
+            }
         }
         let (mut top, mut bottom) = (Panel::top("menu"), Panel::bottom("status"));
         let status =
@@ -2816,6 +2943,8 @@ impl eframe::App for XenAdminApp {
             if let Some(conn) = state.connection(c) {
                 if matches!(request, DialogRequest::InstallUpdates) {
                     self.host_updates.open(Some(conn.id));
+                } else if matches!(request, DialogRequest::BalanceLoad) {
+                    self.balance.open(&state, conn, &self.backend);
                 } else if crate::migrate_ui::takes(conn, &request) {
                     self.migrate.open(conn, request);
                 } else if request.is_device() {
@@ -2893,6 +3022,11 @@ impl eframe::App for XenAdminApp {
         }
         self.org.windows(&ctx, &state, &mut self.ops, &self.backend);
         self.org.search.end_frame();
+        self.errors.append(&mut self.org.search.errors);
+        self.balance
+            .windows(&ctx, &state, &mut self.ops, &self.backend);
+        self.inventory.windows(&ctx, &state, &self.health);
+        self.health_requests();
         self.dev.windows(&ctx, &state, &mut self.ops, &self.backend);
         self.errors.append(&mut self.dev.errors);
         if let Some((c, target)) = self.dev.open_gpu_properties.take()
@@ -3142,6 +3276,9 @@ mod tests {
     // Server updates: the Updates view and the Install Updates wizard
     // (`app/tests/host_updates.rs`).
     mod host_updates;
+    // Health checks, load balancing and the inventory export
+    // (`app/tests/health.rs`).
+    mod health;
     // The approval of an MCP plan in the window, with the MCP server and
     // the mock (`app/tests/mcp_approval.rs`).
     mod mcp_approval;

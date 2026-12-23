@@ -54,6 +54,9 @@ pub enum Tab {
     Gpu,
     /// A server's USB devices (`UsbPage`), drawn by [`crate::dev_ui`].
     Usb,
+    /// The health checks of a pool or standalone server, drawn by
+    /// [`crate::health_ui`].
+    Health,
 }
 
 impl Tab {
@@ -73,6 +76,7 @@ impl Tab {
             Self::Search => crate::org_strings::org_strings().tab_search,
             Self::Gpu => crate::dev_strings::dev_strings().tab_gpu,
             Self::Usb => crate::dev_strings::dev_strings().tab_usb,
+            Self::Health => crate::health_strings::health_strings().tab_health,
         }
     }
 }
@@ -116,7 +120,7 @@ pub fn tabs_for(model: &ConnectionModel, subject: Subject<'_>) -> Vec<Tab> {
             if xen_core::devices::gpu_tab_shown(model) {
                 tabs.push(Tab::Gpu);
             }
-            tabs.extend([Tab::Ha, Tab::Users, Tab::Search]);
+            tabs.extend([Tab::Ha, Tab::Health, Tab::Users, Tab::Search]);
             tabs
         }
         Subject::Host(_, host) if objects::host_is_live(model, host) => {
@@ -135,7 +139,7 @@ pub fn tabs_for(model: &ConnectionModel, subject: Subject<'_>) -> Vec<Tab> {
             }
             tabs.extend([Tab::Console, Tab::Performance]);
             if xen_core::pool::visible_pool(model).is_none() {
-                tabs.push(Tab::Users);
+                tabs.extend([Tab::Health, Tab::Users]);
             }
             tabs.push(Tab::Search);
             tabs
@@ -187,6 +191,7 @@ pub fn page_title(tab: Tab, subject: Subject<'_>) -> &'static str {
         (Tab::Ha, _) => crate::ha_strings::ha_strings().high_availability,
         (Tab::Users, _) => crate::ha_strings::ha_strings().ad_tab_title,
         (Tab::Search, _) => crate::org_strings::org_strings().tab_search,
+        (Tab::Health, _) => crate::health_strings::health_strings().tab_health,
         (Tab::Gpu, _) => crate::dev_strings::dev_strings().tab_gpu,
         (Tab::Usb, _) => crate::dev_strings::dev_strings().usb_devices,
     }
@@ -255,6 +260,7 @@ impl Table {
         self.rows.push(TableRow {
             cells,
             greyed: false,
+            marked: false,
             meter: None,
         });
     }
@@ -265,6 +271,7 @@ impl Table {
         self.rows.push(TableRow {
             cells,
             greyed: false,
+            marked: false,
             meter: Some(meter),
         });
     }
@@ -288,6 +295,8 @@ pub struct TableRow {
     pub cells: Vec<String>,
     /// Drawn greyed out (bond members).
     pub greyed: bool,
+    /// Drawn on the selection's colour (what a finding pointed at).
+    pub marked: bool,
     /// A cell drawn as a usage bar (an SR's usage).
     pub meter: Option<Meter>,
 }
@@ -395,6 +404,7 @@ mod tests {
                 Tab::PhysicalStorage,
                 Tab::Networking,
                 Tab::Ha,
+                Tab::Health,
                 Tab::Users,
                 Tab::Search
             ]

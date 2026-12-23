@@ -94,6 +94,11 @@ impl PathRow {
     }
 }
 
+/// Asks where to save a file, suggesting `name`; `None` when cancelled.
+pub fn save_as(name: &str, filters: Vec<Filter>) -> Option<PathBuf> {
+    choose(name, Pick::Save(filters))
+}
+
 /// Asks for a path; `None` when the dialog is cancelled.
 fn choose(current: &str, pick: Pick) -> Option<PathBuf> {
     #[cfg(test)]

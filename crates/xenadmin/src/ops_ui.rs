@@ -302,6 +302,7 @@ pub fn confirmation(conn: &ConnectionView, request: &ActionRequest) -> Option<Co
         no_default: false,
     };
     match request {
+        ActionRequest::Balance { moves } => Some(crate::balance_ui::confirmation(conn, moves)),
         ActionRequest::Vm { vm, action } => {
             let record = model.vms.get(vm)?;
             let ha = actions::vm_ha_protected(model, record);

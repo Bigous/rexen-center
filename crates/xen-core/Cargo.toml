@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+zip = { workspace = true }
 arc-swap = { workspace = true }
 directories = { workspace = true }
 flate2 = { workspace = true }

@@ -204,6 +204,62 @@ fn host_lights(ui: &mut Ui, light: Color32) {
     painter.circle_filled(pos2(bottom.max.x - 3.0, bottom.center().y), 1.6, light);
 }
 
+/// A finding's severity: a red disc with a cross, an amber triangle with an
+/// exclamation mark or a blue disc with an "i". Read out by its name.
+pub fn severity(ui: &mut Ui, severity: xen_core::health::Severity) {
+    use xen_core::health::Severity;
+    let (rect, response) = ui.allocate_exact_size(SIZE, Sense::hover());
+    let name = crate::health_strings::severity_name(severity);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
+    let painter = ui.painter_at(rect);
+    let color = tone(
+        ui,
+        match severity {
+            Severity::Error => Tone::Error,
+            Severity::Warning => Tone::Warning,
+            Severity::Information => Tone::Info,
+        },
+    );
+    let mark = Stroke::new(1.6, crate::theme::text_on(color));
+    let c = rect.center();
+    match severity {
+        Severity::Error => {
+            painter.circle_filled(c, 6.0, color);
+            painter.line_segment([c + vec2(-2.3, -2.3), c + vec2(2.3, 2.3)], mark);
+            painter.line_segment([c + vec2(-2.3, 2.3), c + vec2(2.3, -2.3)], mark);
+        }
+        Severity::Warning => {
+            painter.add(Shape::convex_polygon(
+                vec![c + vec2(0.0, -6.0), c + vec2(6.5, 5.5), c + vec2(-6.5, 5.5)],
+                color,
+                Stroke::NONE,
+            ));
+            painter.line_segment([c + vec2(0.0, -2.2), c + vec2(0.0, 1.6)], mark);
+            painter.circle_filled(c + vec2(0.0, 3.7), 0.9, mark.color);
+        }
+        Severity::Information => {
+            painter.circle_filled(c, 6.0, color);
+            painter.circle_filled(c + vec2(0.0, -3.0), 0.9, mark.color);
+            painter.line_segment([c + vec2(0.0, -0.8), c + vec2(0.0, 3.4)], mark);
+        }
+    }
+}
+
+/// `icon` with a red dot at its corner when `hint` says why: the pool has
+/// problems.
+pub fn badged(ui: &mut Ui, hint: Option<String>, icon: impl FnOnce(&mut Ui)) {
+    let response = ui.scope(icon).response;
+    let Some(hint) = hint else {
+        return;
+    };
+    let c = response.rect.right_top() + vec2(-2.5, 3.0);
+    // A ring of the panel's colour parts the dot from the icon.
+    ui.painter().circle_filled(c, 4.5, ui.visuals().panel_fill);
+    ui.painter().circle_filled(c, 3.3, tone(ui, Tone::Error));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &hint));
+    response.on_hover_text(hint);
+}
+
 /// A pool: three stacked boxes.
 pub fn pool(ui: &mut Ui) {
     let (rect, painter) = allocate(ui);

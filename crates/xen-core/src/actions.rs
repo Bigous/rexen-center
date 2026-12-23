@@ -558,6 +558,11 @@ pub enum ActionRequest {
     /// Install the servers' updates, with or without restarting them one
     /// at a time (run by [`crate::host_updates_run`]).
     InstallUpdates(Box<crate::host_updates::UpdateSpec>),
+    /// Balance Load: live migrations within the pool, one at a time in this
+    /// order ([`crate::balance_run`]).
+    Balance {
+        moves: Vec<(Ref<Vm>, Ref<Host>)>,
+    },
     /// Forget the rolling update recorded on the pool, putting back what
     /// it changed (`restore_ha`: turn HA on again too).
     DiscardRollingUpdate {
@@ -1045,6 +1050,9 @@ impl ActionRequest {
             }
             Self::DiscardRollingUpdate { .. } => {
                 return vec!["host.enable", "pool.remove_from_other_config"];
+            }
+            Self::Balance { .. } => {
+                return vec!["vm.pool_migrate", "vm.assert_can_boot_here", "task.destroy"];
             }
             Self::Org(request) => return request.rbac_methods(),
             Self::Device(request) => return request.rbac_methods(),

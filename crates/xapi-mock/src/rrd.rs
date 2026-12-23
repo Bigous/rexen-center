@@ -150,6 +150,9 @@ impl Db {
 
     /// The value of data source `name` of an object at time `t`.
     fn value(&self, class: &str, r: &str, name: &str, t: i64) -> f64 {
+        if let Some(fixed) = self.health.load(r, name) {
+            return fixed;
+        }
         let seed = name
             .bytes()
             .fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b)));
@@ -221,12 +224,17 @@ impl Db {
             .collect()
     }
 
-    /// `GET /rrd_updates`: `(status, content type, body)`.
-    pub(crate) fn rrd_updates(&self, query: &Query) -> (u16, &'static str, String) {
+    /// `GET /rrd_updates`: `(status, content type, body)`; `member` is the
+    /// host asked, when not the coordinator.
+    pub(crate) fn rrd_updates(
+        &self,
+        query: &Query,
+        member: Option<String>,
+    ) -> (u16, &'static str, String) {
         let interval = query.int("interval").unwrap_or(5).max(1);
         let start = query.int("start").unwrap_or(0);
         let host = (query.get("host") == Some("true"))
-            .then(|| self.coordinator_host())
+            .then(|| member.or_else(|| self.coordinator_host()))
             .flatten();
         let vm = match query.get("vm_uuid") {
             Some(uuid) => match self.refs_by_uuid("vm", uuid) {

@@ -106,6 +106,8 @@ pub enum OperationKind {
     Device(DeviceKind),
     /// Installing server updates (this console's own).
     HostUpdates(UpdatesKind),
+    /// Balancing the load of `pool`: `count` migrations, one at a time.
+    Balance { pool: String, count: usize },
 }
 
 /// The history entry of a server update operation; `pool` is the pool's
@@ -708,6 +710,13 @@ pub enum OperationStep {
     StartingVApp { name: String },
     /// A step of a server update operation.
     Update(UpdateStep),
+    /// "Migrating '{vm}' to '{host}' ({index} of {count})".
+    BalancingMove {
+        vm: String,
+        host: String,
+        index: usize,
+        count: usize,
+    },
 }
 
 /// How an operation ended (or that it has not).
@@ -883,6 +892,13 @@ pub fn operation_kind(model: &ConnectionModel, request: &ActionRequest) -> Opera
                 _ => UpdatesKind::Discard { pool },
             })
         }
+        ActionRequest::Balance { moves } => OperationKind::Balance {
+            pool: model
+                .pool()
+                .map(|(_, p)| objects::pool_name(model, p))
+                .unwrap_or_default(),
+            count: moves.len(),
+        },
         ActionRequest::Device(r) => OperationKind::Device(device_kind(model, r)),
         request => OperationKind::Provision(provision_kind(model, request)),
     }
@@ -1555,6 +1571,7 @@ fn request_object(model: &ConnectionModel, request: &ActionRequest) -> Option<Op
         | ActionRequest::DrDestroyVApps { .. }
         | ActionRequest::InstallUpdates(_)
         | ActionRequest::DiscardRollingUpdate { .. }
+        | ActionRequest::Balance { .. }
         | ActionRequest::Org(_) => None,
         ActionRequest::Device(r) => {
             return r.vm().map(|vm| OperationObject::Vm(vm.clone()));
@@ -1702,6 +1719,9 @@ pub(crate) fn start_action_with(
             }
             request if request.is_host_updates() => {
                 crate::host_updates_run::run(&shared, connection, op, &session, request).await
+            }
+            ActionRequest::Balance { moves } => {
+                crate::balance_run::run(&shared, connection, op, &session, moves).await
             }
             request if request.is_ha() || request.is_ad() => {
                 crate::ha_run::run(&shared, connection, op, &session, request).await
@@ -2174,7 +2194,12 @@ pub(crate) fn cancel_task(
     });
 }
 
-fn set_busy(shared: &Shared, connection: ConnectionId, object: &OperationObject, busy: bool) {
+pub(crate) fn set_busy(
+    shared: &Shared,
+    connection: ConnectionId,
+    object: &OperationObject,
+    busy: bool,
+) {
     fn toggle<T: Clone + Eq + std::hash::Hash>(set: &mut Arc<HashSet<T>>, item: &T, busy: bool) {
         let mut next = HashSet::clone(set);
         if busy {
@@ -2325,7 +2350,7 @@ pub(crate) fn task_error(error_info: Vec<String>) -> xapi::Error {
 
 /// A read-only question asked before an operation, whose answer the UI
 /// shows next to the choices.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Precheck {
     /// `VM.assert_can_boot_here` on each host (the Start on / Resume on /
     /// Migrate to Server submenus).
@@ -2410,6 +2435,11 @@ pub enum Precheck {
     /// The Install Updates wizard's questions: `check_update` on every
     /// live server and, with `rolling`, the VMs that cannot leave each.
     HostUpdates { rolling: bool },
+    /// The balancing advisor's plan, each move checked with
+    /// `VM.assert_can_boot_here`.
+    Balance {
+        input: Box<crate::balance_run::BalanceInput>,
+    },
 }
 
 /// A VM that keeps a host from entering maintenance mode, and why (an
@@ -2450,6 +2480,7 @@ pub enum PrecheckResult {
     PossibleHosts(Result<Vec<Ref<Host>>, Arc<xapi::Error>>),
     RdpAddress(Option<String>),
     HostUpdates(crate::host_updates::Prechecks),
+    Balance(Result<crate::balance::Plan, Arc<xapi::Error>>),
 }
 
 pub(crate) fn run_precheck(
@@ -2615,6 +2646,11 @@ pub(crate) fn run_precheck(
             ),
             Precheck::HostUpdates { rolling } => PrecheckResult::HostUpdates(
                 crate::host_updates_run::prechecks(&shared, &session, connection, rolling).await,
+            ),
+            Precheck::Balance { input } => PrecheckResult::Balance(
+                crate::balance_run::recommend(&session, &input)
+                    .await
+                    .map_err(Arc::new),
             ),
         };
         shared.notify(Notification::Precheck {

@@ -344,6 +344,93 @@ pub fn vm_is_hvm(vm: &VmRecord) -> bool {
     !vm.hvm_boot_policy.is_empty()
 }
 
+/// Windows guests get the "new" virtualization state, drivers and
+/// management agent apart (`VM.HasNewVirtualisationStates`).
+pub fn vm_is_windows(model: &ConnectionModel, vm: &VmRecord) -> bool {
+    if !vm_is_hvm(vm) || vm.platform.get("viridian").map(String::as_str) != Some("true") {
+        return false;
+    }
+    let Some(gm) = model.get(&vm.guest_metrics) else {
+        return true;
+    };
+    let distro = gm.os_version.get("distro").map(|s| s.to_lowercase());
+    let linux = [
+        "debian",
+        "rhel",
+        "fedora",
+        "centos",
+        "scientific",
+        "oracle",
+        "sles",
+        "lsb",
+        "boot2docker",
+        "freebsd",
+        "ubuntu",
+        "suse",
+        "gentoo",
+        "almalinux",
+        "rocky",
+    ];
+    if distro.is_some_and(|d| linux.iter().any(|l| d.contains(l))) {
+        return false;
+    }
+    !gm.os_version
+        .get("uname")
+        .is_some_and(|u| u.to_lowercase().contains("netscaler"))
+}
+
+/// The guest tools of a running VM, as the General tab judges them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestTools {
+    /// Not running, no metrics yet, or started less than two minutes ago.
+    Unknown,
+    Missing,
+    /// The version (`major.minor`).
+    OutOfDate(String),
+    /// The version, when the guest reports one.
+    Installed(Option<String>),
+}
+
+/// The state of `vm`'s guest tools at `now` (Unix seconds). A Windows
+/// guest is judged by its I/O drivers; another by the version its agent
+/// reports.
+pub fn guest_tools(model: &ConnectionModel, vm: &VmRecord, now: i64) -> GuestTools {
+    if vm.power_state != VmPowerState::Running {
+        return GuestTools::Unknown;
+    }
+    let Some(gm) = model.get(&vm.guest_metrics) else {
+        return GuestTools::Unknown;
+    };
+    let version = match (
+        gm.pv_drivers_version.get("major"),
+        gm.pv_drivers_version.get("minor"),
+    ) {
+        (Some(major), Some(minor)) => Some(format!("{major}.{minor}")),
+        _ => None,
+    };
+    let windows = vm_is_windows(model, vm);
+    let present = if windows {
+        gm.pv_drivers_detected
+    } else {
+        version.is_some()
+    };
+    if !present {
+        let started = model
+            .get(&vm.metrics)
+            .and_then(|m| m.start_time.unix_seconds())
+            .unwrap_or(0);
+        return if now - started < 120 {
+            GuestTools::Unknown
+        } else {
+            GuestTools::Missing
+        };
+    }
+    match version {
+        Some(v) if !windows && !gm.pv_drivers_up_to_date => GuestTools::OutOfDate(v),
+        v => GuestTools::Installed(v),
+    }
+}
+
 /// Operating system name reported by the guest agent (`os_version["name"]`
 /// up to the first `|`, without a leading "Microsoft"), if any.
 pub fn vm_os_name(model: &ConnectionModel, vm: &VmRecord) -> Option<String> {

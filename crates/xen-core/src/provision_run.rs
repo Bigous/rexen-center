@@ -160,6 +160,7 @@ pub(crate) async fn run(
         | ActionRequest::Org(_)
         | ActionRequest::InstallUpdates(_)
         | ActionRequest::DiscardRollingUpdate { .. }
+        | ActionRequest::Balance { .. }
         | ActionRequest::Device(_)
         | ActionRequest::DismissAlerts { .. }
         | ActionRequest::SetPerfmon { .. }

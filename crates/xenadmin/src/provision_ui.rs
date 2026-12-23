@@ -142,6 +142,8 @@ pub enum DialogRequest {
     DrWizard,
     /// The Install Updates wizard for this connection's pool or server.
     InstallUpdates,
+    /// Balance Load... of a pool ([`crate::balance_ui`]).
+    BalanceLoad,
     /// Manage vTPMs... (`VtpmManagementDialog`, F14a).
     ManageVtpm(Ref<Vm>),
     /// Memory Settings: the dialog for one VM, the wizard for several
@@ -729,6 +731,7 @@ impl ProvisionUi {
             | DialogRequest::ConfigureDr
             | DialogRequest::DrWizard
             | DialogRequest::InstallUpdates
+            | DialogRequest::BalanceLoad
             | DialogRequest::ManageVtpm(_)
             | DialogRequest::MemorySettings(_) => {
                 return;

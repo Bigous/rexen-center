@@ -966,3 +966,77 @@ fn mcp_approval_screenshot() {
     drop(h);
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// The Health tab and page, Options > Health, the Balance Load dialog and
+/// the inventory export, in light and dark, over the lab pool with an
+/// overloaded server.
+///
+/// ```text
+/// REXEN_SCREENSHOTS_DIR=/some/dir cargo test -p xenadmin \
+///   --features readme-screenshots health_screenshots -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "writes screenshots to REXEN_SCREENSHOTS_DIR (mock server only)"]
+fn health_screenshots() {
+    use super::health::{POOL, loaded_lab, set_loads};
+    use crate::health_strings::health_strings;
+
+    let dir =
+        PathBuf::from(std::env::var("REXEN_SCREENSHOTS_DIR").expect("set REXEN_SCREENSHOTS_DIR"));
+    std::fs::create_dir_all(&dir).expect("the screenshot folder");
+    let runtime = runtime();
+    let server = runtime.block_on(MockServer::start_with_records(false, loaded_lab()));
+    set_loads(&runtime, &server);
+    // A repository that lost its connection to one server, and a clock.
+    let pbd = server
+        .refs("pbd")
+        .into_iter()
+        .find(|r| {
+            server.field("pbd", r, "SR") == Some(serde_json::json!("OpaqueRef:sr-nfs"))
+                && server.field("pbd", r, "host") == Some(serde_json::json!(super::health::H2))
+        })
+        .expect("the PBD");
+    server.set_field("pbd", &pbd, "currently_attached", serde_json::json!(false));
+    server.set_clock_offset(super::health::H2, 42);
+    let mut h = screenshot_harness(&runtime);
+    let s = health_strings();
+    for (theme, suffix) in [(ThemeSetting::Light, "light"), (ThemeSetting::Dark, "dark")] {
+        set_theme(&mut h, theme);
+        if first_conn(&h).is_none() {
+            connect_through_dialog(&mut h, &server.address(), xapi_mock::PASSWORD);
+            step_until(&mut h, "tree", |h| {
+                h.query_by_label("Lab Pool").is_some()
+                    && first_conn(h).is_some_and(|c| c.rbac.is_some())
+            });
+        }
+        h.state_mut().events_open = false;
+        let conn = first_conn(&h).unwrap().id;
+        select(&mut h, Selection::Pool(conn, Ref::new(POOL)));
+        h.state_mut().tab = Tab::Health;
+        let cpu = "The CPUs of 'xcp-host-01' averaged 95% over the last 15 minutes.";
+        step_until(&mut h, "the load", |h| shows(h, cpu));
+        settle(&mut h);
+        press(&mut h, cpu);
+        shoot(&mut h, &dir, &format!("health-tab-{suffix}.png"));
+        press(&mut h, cpu);
+        select(&mut h, Selection::Health);
+        shoot(&mut h, &dir, &format!("health-page-{suffix}.png"));
+        press(&mut h, s.options);
+        shoot(&mut h, &dir, &format!("health-options-{suffix}.png"));
+        press(&mut h, crate::i18n::strings().close);
+        h.state_mut()
+            .ops
+            .dialog_requests
+            .push((conn, crate::provision_ui::DialogRequest::BalanceLoad));
+        step_until(&mut h, "the advice", |h| {
+            h.state().balance.proposed().is_some()
+        });
+        settle(&mut h);
+        shoot(&mut h, &dir, &format!("balance-load-{suffix}.png"));
+        press(&mut h, crate::i18n::strings().cancel);
+        h.state_mut().inventory.open();
+        settle(&mut h);
+        shoot(&mut h, &dir, &format!("export-inventory-{suffix}.png"));
+        press(&mut h, crate::i18n::strings().cancel);
+    }
+}

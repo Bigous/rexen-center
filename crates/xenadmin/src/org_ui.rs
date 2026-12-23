@@ -106,6 +106,8 @@ pub struct OrgUi {
     pub imported: Option<Search>,
     /// The drag-and-drop status text (`DragDropCommandActivated`).
     pub drop_hint: Option<String>,
+    /// Health of the views menu was chosen.
+    pub open_health: bool,
 }
 
 impl Default for OrgUi {
@@ -118,6 +120,7 @@ impl Default for OrgUi {
             tab_search: false,
             imported: None,
             drop_hint: None,
+            open_health: false,
         }
     }
 }
@@ -432,6 +435,7 @@ impl OrgUi {
         let more_on = matches!(&self.mode, NavMode::View(v) if *v != OrgView::Objects)
             || matches!(self.mode, NavMode::Saved(_));
         let mut chosen = None;
+        let mut health = false;
         let current = self.mode.clone();
         changed |= crate::controls::segmented_with_menu(
             ui,
@@ -478,12 +482,19 @@ impl OrgUi {
                         ui.close();
                     }
                 }
+                ui.separator();
+                let label = crate::health_strings::health_strings().page_title;
+                if ui.selectable_label(false, label).clicked() {
+                    health = true;
+                    ui.close();
+                }
             },
         );
         if let Some(mode) = chosen {
             self.mode = mode;
             changed = true;
         }
+        self.open_health |= health;
         changed
     }
 

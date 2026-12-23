@@ -5633,6 +5633,7 @@ dependencies = [
  "xapi-mock",
  "xen-rrd",
  "xen-vnc",
+ "zip",
 ]
 
 [[package]]

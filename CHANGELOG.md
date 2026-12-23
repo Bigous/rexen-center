@@ -43,6 +43,23 @@ All notable changes to ReXen Center. Versions follow the workspace version in
   no browser page unless its origin is listed. Each session has its own
   plans and VMs, and `approval = "client"` asks on the stream of the call
   that waits. stdio stays the default and is unchanged.
+- **Health checks, a load balancing advisor and an inventory export**
+  (for [#20](https://github.com/carcamano/rexen-center/issues/20)): a
+  **Health** tab on a pool and on a standalone server, and a **Health**
+  page over every connected pool, say what is wrong, why it matters and
+  offer the console's own actions that fix it. The checks cover servers,
+  storage, networks, VMs, high availability and alerts, with thresholds
+  in **Options > Health**, findings that can be ignored per object, a
+  badge on the pool's icon and a report in Markdown. **Pool > Balance
+  Load** proposes the VM migrations that even out the servers' CPU and
+  memory, each checked with the server, and runs the ticked ones one at a
+  time once confirmed; it honours the tags `no-balance` and
+  `anti-affinity:<group>` and keeps an HA pool able to survive its
+  failures. **File > Export Inventory** writes the pools as CSV files, in
+  a folder or a ZIP file, and the Search tab exports the grid it shows.
+  The MCP server has two more read tools, `get_health` and
+  `get_balance_recommendations`. Not in this change: automatic balancing
+  and packing VMs onto fewer servers.
 
 ## 0.5.0 — 2026-12-13
 

@@ -10,7 +10,7 @@ use xapi::{
     VmRecord,
 };
 use xen_core::format::{datetime_utc, disk_size, memory_size};
-use xen_core::objects::{self, VmKind};
+use xen_core::objects::{self, GuestTools, VmKind};
 
 use super::{Ctx, Row, Section, pool_display_name, pretty_duration, vm_display_name, yes_no};
 use crate::i18n::fill;
@@ -246,46 +246,12 @@ fn vm_on_shared_storage(ctx: Ctx<'_>, vm: &VmRecord) -> bool {
     has_disk || !local_cd
 }
 
-/// Windows guests get the "new" multi-line state (`VM.HasNewVirtualisationStates`).
-fn is_windows(ctx: Ctx<'_>, vm: &VmRecord) -> bool {
-    if !objects::vm_is_hvm(vm) || vm.platform.get("viridian").map(String::as_str) != Some("true") {
-        return false;
-    }
-    let Some(gm) = ctx.model.get(&vm.guest_metrics) else {
-        return true;
-    };
-    let distro = gm.os_version.get("distro").map(|s| s.to_lowercase());
-    let linux = [
-        "debian",
-        "rhel",
-        "fedora",
-        "centos",
-        "scientific",
-        "oracle",
-        "sles",
-        "lsb",
-        "boot2docker",
-        "freebsd",
-        "ubuntu",
-        "suse",
-        "gentoo",
-        "almalinux",
-        "rocky",
-    ];
-    if distro.is_some_and(|d| linux.iter().any(|l| d.contains(l))) {
-        return false;
-    }
-    !gm.os_version
-        .get("uname")
-        .is_some_and(|u| u.to_lowercase().contains("netscaler"))
-}
-
 fn virtualization_state(ctx: Ctx<'_>, vm: &VmRecord) -> Option<Row> {
     let t = tab_strings();
     let m = ctx.model;
     let running = vm.power_state == VmPowerState::Running;
     let gm = m.get(&vm.guest_metrics);
-    if is_windows(ctx, vm) {
+    if objects::vm_is_windows(m, vm) {
         let mut lines = Vec::new();
         if running {
             match gm {
@@ -327,26 +293,16 @@ fn virtualization_state(ctx: Ctx<'_>, vm: &VmRecord) -> Option<Row> {
     if !running {
         return None;
     }
-    let Some(gm) = gm else {
-        return Some(Row::new(t.virt_state, t.vs_unknown));
-    };
-    let major = gm.pv_drivers_version.get("major");
-    let minor = gm.pv_drivers_version.get("minor");
-    let (Some(major), Some(minor)) = (major, minor) else {
-        let started = m
-            .get(&vm.metrics)
-            .and_then(|metrics| metrics.start_time.unix_seconds())
-            .unwrap_or(0);
-        if ctx.now - started < 120 {
-            return Some(Row::new(t.virt_state, t.vs_unknown));
+    Some(match objects::guest_tools(m, vm, ctx.now) {
+        GuestTools::Unknown => Row::new(t.virt_state, t.vs_unknown),
+        GuestTools::Missing => Row::warn(t.virt_state, t.vs_tools_missing),
+        GuestTools::OutOfDate(v) => {
+            Row::warn(t.virt_state, fill(t.vs_tools_old, &[("version", &v)]))
         }
-        return Some(Row::warn(t.virt_state, t.vs_tools_missing));
-    };
-    let version = format!("{major}.{minor}");
-    Some(if gm.pv_drivers_up_to_date {
-        Row::new(t.virt_state, fill(t.vs_optimized, &[("version", &version)]))
-    } else {
-        Row::warn(t.virt_state, fill(t.vs_tools_old, &[("version", &version)]))
+        GuestTools::Installed(v) => Row::new(
+            t.virt_state,
+            fill(t.vs_optimized, &[("version", &v.unwrap_or_default())]),
+        ),
     })
 }
 

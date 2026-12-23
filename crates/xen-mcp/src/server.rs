@@ -13,7 +13,7 @@ use xapi::{Endpoint, Ref};
 use xen_core::branding;
 use xen_core::{
     BackendHandle, BackendOptions, Command, ConnectionError, ConnectionId, ConnectionStatus,
-    ConnectionView, Notification,
+    ConnectionView, Notification, PrecheckResult,
 };
 
 use crate::audit::{AuditEntry, AuditLog, Outcome, redact, rfc3339};
@@ -218,6 +218,9 @@ pub struct McpServer {
     plan_numbers: AtomicU64,
     /// Where the window's approvals are exchanged (`approval = "window"`).
     pub(crate) approvals: Option<crate::approval::Approvals>,
+    /// Questions the backend has not answered yet, by their number.
+    prechecks: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<PrecheckResult>>>,
+    pub(crate) precheck_numbers: AtomicU64,
 }
 
 impl std::fmt::Debug for McpServer {
@@ -284,6 +287,8 @@ impl McpServer {
             timings,
             plan_numbers: AtomicU64::new(1),
             approvals,
+            prechecks: Mutex::new(HashMap::new()),
+            precheck_numbers: AtomicU64::new(1),
         });
         tokio::spawn(pump(Arc::downgrade(&server), notifications));
         for slot in &server.slots {
@@ -318,6 +323,14 @@ impl McpServer {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    pub(crate) fn prechecks(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<u64, tokio::sync::oneshot::Sender<PrecheckResult>>> {
+        self.prechecks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_problem(&self, server: &str, text: String) {
@@ -559,8 +572,8 @@ pub(crate) struct AuditEvent<'a> {
 }
 
 /// Drains the backend's notifications: refuses certificate questions
-/// (only pinned certificates are used here) and remembers why a server
-/// could not connect.
+/// (only pinned certificates are used here), remembers why a server could
+/// not connect and hands on the answers to [`McpServer::prechecks`].
 async fn pump(server: std::sync::Weak<McpServer>, mut rx: UnboundedReceiver<Notification>) {
     while let Some(n) = rx.recv().await {
         let Some(server) = server.upgrade() else {
@@ -586,6 +599,12 @@ async fn pump(server: std::sync::Weak<McpServer>, mut rx: UnboundedReceiver<Noti
             }
             Notification::ConnectionRefused { server: s, error } => {
                 server.set_problem(&s, describe_connection_error(&error));
+            }
+            Notification::Precheck { id, result, .. } => {
+                let waiting = server.prechecks().remove(&id);
+                if let Some(tell) = waiting {
+                    let _ = tell.send(result);
+                }
             }
             _ => {}
         }

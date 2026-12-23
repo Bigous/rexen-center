@@ -14,6 +14,7 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::{ComboBox, DragValue, Grid, Id, RichText, ScrollArea, TextEdit, Ui};
+use xen_core::inventory::Csv;
 use xen_core::org::{self, CustomFieldType, CustomFieldValue};
 use xen_core::search::{
     DateMatch, Filter, GroupKind, Grouping, GroupingKind, IntMatch, ObjectTypes, PropertyName,
@@ -58,6 +59,8 @@ pub struct SearchPanel {
     pub hidden_columns: HashSet<String>,
     metrics: HashMap<ConnectionId, MetricsHandle>,
     shown: bool,
+    /// Files that could not be written.
+    pub errors: Vec<String>,
 }
 
 impl Default for SearchPanel {
@@ -72,6 +75,7 @@ impl Default for SearchPanel {
             hidden_columns: HashSet::new(),
             metrics: HashMap::new(),
             shown: false,
+            errors: Vec::new(),
         }
     }
 }
@@ -1241,6 +1245,51 @@ pub fn column_title(column: &str) -> String {
     }
 }
 
+/// The grid as a table to write: the shown columns as they read there, the
+/// group each object is in and its UUID.
+pub fn csv(w: &World<'_>, metrics: &Metrics, columns: &[String], rows: &[GridRow]) -> Csv {
+    let s = crate::health_strings::health_strings();
+    let grouped = rows.iter().any(|r| matches!(r, GridRow::Group { .. }));
+    let mut titles: Vec<String> = Vec::new();
+    if grouped {
+        titles.push(s.col_group.to_owned());
+    }
+    titles.extend(columns.iter().map(|c| column_title(c)));
+    titles.push(s.col_uuid.to_owned());
+    let mut path: Vec<(usize, &str)> = Vec::new();
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            GridRow::Group { depth, label, .. } => {
+                path.retain(|(d, _)| d < depth);
+                path.push((*depth, label));
+            }
+            GridRow::Object { depth, object } => {
+                path.retain(|(d, _)| d < depth);
+                let mut cells = Vec::new();
+                if grouped {
+                    let labels: Vec<&str> = path.iter().map(|(_, l)| *l).collect();
+                    cells.push(labels.join(" / "));
+                }
+                cells.extend(columns.iter().map(|c| {
+                    if c == "name" {
+                        w.name(object)
+                    } else {
+                        cell(w, metrics, object, c).0
+                    }
+                }));
+                cells.push(w.uuid(object).unwrap_or_default());
+                out.push(cells);
+            }
+        }
+    }
+    Csv {
+        file: "search.csv".to_owned(),
+        columns: titles,
+        rows: out,
+    }
+}
+
 /// A row of the grid.
 pub enum GridRow {
     Group {
@@ -1416,6 +1465,21 @@ impl SearchPanel {
         }
     }
 
+    /// Asks for a file and writes `csv` to it.
+    fn export_csv(&mut self, csv: &Csv) {
+        let s = crate::health_strings::health_strings();
+        let filter = crate::file_dialog::Filter {
+            name: s.filter_csv,
+            extensions: &["csv"],
+        };
+        if let Some(path) = crate::file_dialog::save_as(&csv.file, vec![filter])
+            && let Err(e) = xen_core::inventory::write_file(&path, csv.text().as_bytes())
+        {
+            self.errors
+                .push(fill(s.save_failed, &[("error", &e.to_string())]));
+        }
+    }
+
     /// Draws the tab for `base` (the search the selection gives).
     pub fn show(
         &mut self,
@@ -1430,6 +1494,7 @@ impl SearchPanel {
         let metrics = self.metrics(state, backend);
         let w = world(state);
         let mut action = None;
+        let mut export_csv = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(&self.title).strong().size(15.0));
         });
@@ -1467,6 +1532,8 @@ impl SearchPanel {
             if ui.button(s.import).clicked() {
                 action = Some(SearchAction::Import);
             }
+            let csv = crate::health_strings::health_strings().search_export;
+            export_csv = ui.button(csv).clicked();
         });
         if self.options_open {
             egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -1545,6 +1612,9 @@ impl SearchPanel {
         let nodes = w.group(&self.search);
         let columns = self.columns(&w);
         let rows = self.rows(&w, &metrics, &nodes);
+        if export_csv {
+            self.export_csv(&csv(&w, &metrics, &columns, &rows));
+        }
         if rows.is_empty() {
             ui.label(RichText::new(s.no_results).weak());
             return action;

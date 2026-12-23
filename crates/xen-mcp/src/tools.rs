@@ -72,6 +72,8 @@ pub const READ_TOOLS: &[&str] = &[
     "list_isos",
     "list_tasks",
     "get_vm_metrics_summary",
+    "get_health",
+    "get_balance_recommendations",
 ];
 
 /// Names of the write tools a configuration without `groups` has (the
@@ -213,6 +215,7 @@ pub fn definitions(config: &WriteConfig) -> Vec<Value> {
         ),
     ];
     out.extend(crate::reads::definitions());
+    out.extend(crate::health::definitions());
     out.extend(crate::writes::definitions(config));
     if config.plans() {
         out.extend(crate::plans::definitions(config));
@@ -242,6 +245,10 @@ pub async fn call_read(
         "get_performance" => crate::perf::get_performance(server, call, args).await,
         "list_templates" | "list_isos" | "list_tasks" | "get_vm_metrics_summary" => {
             crate::reads::call(server, call, name, args).await
+        }
+        "get_health" => crate::health::get_health(server, call, args).await,
+        "get_balance_recommendations" => {
+            crate::health::get_balance_recommendations(server, call, args).await
         }
         _ => return None,
     })

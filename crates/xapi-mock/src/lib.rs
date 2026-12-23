@@ -76,12 +76,14 @@
 //! behind a dead network link), [`MockServer::fail_method`] (a call or
 //! its task fails with a given XAPI error) and
 //! [`MockServer::refuse_migration_to`] (migrations to a host fail).
+//! Loads, clocks and refused moves are set as described in [`health`].
 
 pub mod ad;
 pub mod appliance;
 pub mod devices;
 pub mod dr;
 pub mod ha;
+pub mod health;
 pub mod host_updates;
 pub mod migrate;
 pub mod networking;
@@ -184,6 +186,8 @@ pub struct MockServer {
     tls: bool,
     state: Arc<State>,
     running: Mutex<Option<Running>>,
+    /// The ports of pool members ([`MockServer::serve_member`]).
+    members: Mutex<Vec<Running>>,
 }
 
 /// The accept loop and the live client connections of a started server.
@@ -237,6 +241,7 @@ impl MockServer {
             tls,
             state,
             running: Mutex::new(Some(running)),
+            members: Mutex::default(),
         }
     }
 
@@ -883,6 +888,9 @@ impl MockServer {
 impl Drop for MockServer {
     fn drop(&mut self) {
         self.stop();
+        for member in lock(&self.members).drain(..) {
+            member.stop();
+        }
     }
 }
 
@@ -1006,6 +1014,7 @@ impl State {
             vmss: vmss::World::default(),
             dr: dr::World::default(),
             updates: host_updates::World::default(),
+            health: health::World::default(),
         };
         db.init_sr_ops();
         db.init_vif_ops();
@@ -1128,6 +1137,8 @@ struct Db {
     dr: dr::World,
     /// Server updates.
     updates: host_updates::World,
+    /// Fixed loads, wrong clocks, refused moves.
+    health: health::World,
 }
 
 impl Db {
@@ -1688,8 +1699,13 @@ fn rrd_get(state: &Arc<State>, req: &Request<Incoming>) -> Response<Full<Bytes>>
         return plain(StatusCode::UNAUTHORIZED, "session invalid");
     }
     let json = query.get("json") == Some("true");
+    let member = req
+        .headers()
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|authority| db.health.member(authority));
     let (status, content_type, body) = match path.as_str() {
-        "/rrd_updates" => db.rrd_updates(&query),
+        "/rrd_updates" => db.rrd_updates(&query, member),
         "/host_rrds" => db.full_rrd(None, json),
         _ => match query.get("uuid") {
             Some(uuid) => db.full_rrd(Some(uuid), json),
@@ -1949,7 +1965,7 @@ async fn dispatch(state: &Arc<State>, method: &str, params: &[Value]) -> Reply {
                 .objects
                 .contains_key(&("host".to_owned(), host.to_owned()))
             {
-                Ok(json!(format!("{}Z", vmss::stamp(db.vmss.now()))))
+                Ok(json!(format!("{}Z", vmss::stamp(db.server_time(host)))))
             } else {
                 api_error("HANDLE_INVALID", &["host", host])
             }

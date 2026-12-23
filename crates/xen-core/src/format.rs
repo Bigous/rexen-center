@@ -152,6 +152,24 @@ pub fn day_utc(unix_seconds: i64) -> String {
     format!("{} {day}", MONTHS[(month - 1) as usize])
 }
 
+/// UTC in ISO 8601, `2026-11-25T12:00:00Z` (files and exports).
+pub fn iso_utc(unix_seconds: i64) -> String {
+    let (year, month, day) = civil_from_days(unix_seconds.div_euclid(86_400));
+    let t = unix_seconds.rem_euclid(86_400);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        t / 3600,
+        t % 3600 / 60,
+        t % 60
+    )
+}
+
+/// The UTC date, `MMM d, yyyy`.
+pub fn date_utc(unix_seconds: i64) -> String {
+    let (year, month, day) = civil_from_days(unix_seconds.div_euclid(86_400));
+    format!("{} {day}, {year}", MONTHS[(month - 1) as usize])
+}
+
 /// A date only (`MMM d, yyyy`).
 pub fn date(year: i64, month: u32, day: u32) -> Option<String> {
     let name = MONTHS.get(month.checked_sub(1)? as usize)?;

@@ -578,6 +578,9 @@ pub fn operation_title(kind: &OperationKind, server: &str) -> String {
         OperationKind::Org(kind) => crate::org_strings::org_title(kind),
         OperationKind::Device(kind) => crate::dev_strings::device_title(kind),
         OperationKind::HostUpdates(kind) => crate::host_updates_strings::updates_title(kind),
+        OperationKind::Balance { pool, count } => {
+            crate::health_strings::balance_title(pool, *count)
+        }
     }
 }
 
@@ -726,6 +729,9 @@ fn provision_title(kind: &ProvisionKind) -> String {
 pub fn operation_step(step: &OperationStep) -> String {
     if let OperationStep::Update(step) = step {
         return crate::host_updates_strings::updates_step(step);
+    }
+    if let Some(text) = crate::health_strings::balance_step(step) {
+        return text;
     }
     if let Some(text) = crate::ovf_strings::ovf_step(step) {
         return text;

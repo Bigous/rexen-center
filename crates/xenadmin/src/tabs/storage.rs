@@ -312,7 +312,14 @@ fn vms_of_vdi(ctx: Ctx<'_>, vdi_ref: &Ref<xapi::Vdi>, vdi: &VdiRecord) -> String
 }
 
 /// The virtual disks of an SR.
+#[cfg(test)]
 pub fn sr_disks(ctx: Ctx<'_>, sr: &SrRecord) -> Table {
+    sr_disks_marked(ctx, sr, &[])
+}
+
+/// [`sr_disks`] with the rows of `marked` marked (what a finding of the
+/// health checks pointed at).
+pub fn sr_disks_marked(ctx: Ctx<'_>, sr: &SrRecord, marked: &[Ref<xapi::Vdi>]) -> Table {
     let t = tab_strings();
     let m = ctx.model;
     let mut table = Table::new(vec![
@@ -349,6 +356,9 @@ pub fn sr_disks(ctx: Ctx<'_>, sr: &SrRecord) -> Table {
             }
             .to_owned(),
         ]);
+        if let Some(row) = table.rows.last_mut() {
+            row.marked = marked.contains(r);
+        }
     }
     table
 }

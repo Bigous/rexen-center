@@ -183,6 +183,26 @@ pub enum Command {
         connection: ConnectionId,
         link: crate::search_metrics::MetricsLink,
     },
+    /// Measure the load and clocks of a connection's hosts until the
+    /// [`HealthHandle`](crate::health_run::HealthHandle) paired with `link`
+    /// is dropped.
+    WatchLoad {
+        connection: ConnectionId,
+        link: crate::health_run::HealthLink,
+    },
+    /// Options > Health: the thresholds and which checks run.
+    SetHealthOptions(Box<crate::health::HealthSettings>),
+    /// Hide a check's findings on one object, or show them again.
+    IgnoreFinding {
+        check: crate::health::Check,
+        uuid: String,
+        name: String,
+        ignore: bool,
+    },
+    /// Remember since when the conditions without a date on the server
+    /// hold in this connection's pool
+    /// ([`HealthSettings::note_seen`](crate::health::HealthSettings::note_seen)).
+    NoteHealthSeen { connection: ConnectionId },
     /// New Pool (`CreatePoolAction`): the server of `coordinator` becomes
     /// the coordinator of pool `name`, and the servers of `members` join it.
     NewPool {
@@ -1153,11 +1173,17 @@ async fn run(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>
             Command::CancelOperation { operation } => {
                 shared.cancel_transfer(operation);
                 let state = shared.state();
-                // An update run stops between steps (the flag above): its
+                // An update or balancing run stops between steps (the flag
+                // above): its
                 // current task is never cut short.
                 let target = state
                     .operation(operation)
-                    .filter(|op| !matches!(op.kind, OperationKind::HostUpdates(_)))
+                    .filter(|op| {
+                        !matches!(
+                            op.kind,
+                            OperationKind::HostUpdates(_) | OperationKind::Balance { .. }
+                        )
+                    })
                     .and_then(|op| Some((op.connection?, op.task.clone()?)));
                 if let Some((connection, task)) = target
                     && let Some(session) =
@@ -1218,6 +1244,55 @@ async fn run(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>
                 }
                 None => tracing::debug!("search metrics ignored: no such connection"),
             },
+            Command::WatchLoad { connection, link } => match active.get(&connection) {
+                Some(c) => {
+                    let env = crate::performance::PerfEnv {
+                        shared: shared.clone(),
+                        connection,
+                        session: c.session.clone(),
+                    };
+                    tokio::spawn(crate::health_run::run(env, link));
+                }
+                None => tracing::debug!("load watch ignored: no such connection"),
+            },
+            Command::SetHealthOptions(edited) => {
+                let settings = shared
+                    .store()
+                    .update_settings(|s| s.health.set_options(&edited));
+                shared.publish_settings(settings);
+            }
+            Command::IgnoreFinding {
+                check,
+                uuid,
+                name,
+                ignore,
+            } => {
+                let settings = shared.store().update_settings(|s| {
+                    if ignore {
+                        s.health.ignore(check, &uuid, &name);
+                    } else {
+                        s.health.restore(check, &uuid);
+                    }
+                });
+                shared.publish_settings(settings);
+            }
+            Command::NoteHealthSeen { connection } => {
+                let state = shared.state();
+                // Computed again here: the UI may have asked twice.
+                let seen = state
+                    .connection(connection)
+                    .filter(|c| c.status.is_connected())
+                    .and_then(|c| {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs() as i64);
+                        state.settings.health.note_seen(&c.model, now)
+                    });
+                if let Some(seen) = seen {
+                    let settings = shared.store().update_settings(|s| s.health.seen = seen);
+                    shared.publish_settings(settings);
+                }
+            }
             Command::NewPool {
                 coordinator,
                 members,
